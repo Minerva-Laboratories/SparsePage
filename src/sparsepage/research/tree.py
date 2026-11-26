@@ -71,13 +71,16 @@ def summarize(st, q, s):
 
 
 class Tree:
-    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, mode="flat", pp=6, drop=False, head_dim=256, contig=False):
+    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, mode="flat", pp=6, drop=False, head_dim=256, contig=False,
+                 sample=None, sfrac=0.0):
         self.Hkv, self.dev = Hkv, device
         self.kraw = torch.zeros(Tmax, Hkv, head_dim, dtype=torch.bfloat16, device=device)
         self.vraw = torch.zeros_like(self.kraw)
         self.n = 0
         self.scale = head_dim ** -0.5
         self.rho, self.mode, self.pp, self.drop, self.contig = rho, mode, pp, drop, contig
+        self.sample, self.sfrac = sample, sfrac      # residual sampling instead of the summaries ('uniform' | 'importance')
+        self.gen = torch.Generator(device=device).manual_seed(1234)
         self.name = f"tree {mode} rho={rho}" + (" drop" if drop else "")
         self.cost, self.steps = 0.0, 0
 
@@ -109,7 +112,8 @@ class Tree:
             cent = torch.zeros(self.nb, D, device=K.device).index_add_(0, lab, Xq) / cnt.clamp_min(1)[:, None].float()
             cent[cnt == 0] = 1e6
             plab = kmeans(cent, self.npar, seed=100 + h)                    # parent of each node
-            self.heads.append(dict(lab=lab, plab=plab, size=cnt.float(),
+            self.heads.append(dict(lab=lab, plab=plab, size=cnt.float(), tok_by_node=torch.argsort(lab, stable=True),
+                                   start=torch.cumsum(cnt, 0) - cnt,
                                    c=node_stats(K, V, lab, self.nb), p=node_stats(K, V, plab[lab], self.npar)))
 
     def attend(self, q):
@@ -144,7 +148,24 @@ class Tree:
             tok[self.r0:self.r1] = copen[H_["lab"]]
             lg = [torch.where(tok[None], sc, torch.tensor(-math.inf, device=q.device))]
             vals = [None]
-            if not self.drop:
+            nsamp = 0
+            if self.sample is not None:                                         # unbiased residual estimate by sampling
+                nsamp = max(1, round(self.sfrac * n_tok))
+                un = ~copen
+                if self.sample == "uniform":
+                    cand = (un[H_["lab"]]).nonzero()[:, 0]
+                    pick = cand[torch.randint(len(cand), (nsamp,), generator=self.gen, device=q.device)]
+                    logw = torch.full((nsamp,), math.log(len(cand) / nsamp), device=q.device)
+                else:                                                           # nodes by estimated mass, token uniform
+                    sc_n = torch.where(un & (H_["size"] > 0), score, torch.tensor(-math.inf, device=q.device))
+                    pn = torch.softmax(sc_n, 0)
+                    nd = torch.multinomial(pn, nsamp, replacement=True, generator=self.gen)
+                    off = (torch.rand(nsamp, generator=self.gen, device=q.device) * H_["size"][nd]).long()
+                    pick = H_["tok_by_node"][H_["start"][nd] + off]
+                    logw = -torch.log(nsamp * pn[nd] / H_["size"][nd])
+                pick = pick + self.r0
+                lg.append(sc[:, pick] + logw[None]); vals.append(("tok", V[pick]))
+            elif not self.drop:
                 lg.append(torch.where((elig & ~copen)[None], lmc, torch.tensor(-math.inf, device=q.device)))
                 vals.append(valc)
                 if self.mode != "flat":
@@ -155,9 +176,12 @@ class Tree:
             for x, v in zip(lg, vals):
                 p = torch.exp(x - M)
                 den = den + p.sum(-1)
-                num = num + (p @ V if v is None else torch.einsum("gn,gnd->gd", p, v))
+                if isinstance(v, tuple):
+                    num = num + p @ v[1]
+                else:
+                    num = num + (p @ V if v is None else torch.einsum("gn,gnd->gd", p, v))
             out.append(num / den[:, None])
-            cost += (float(tok.sum()) + neval * node_cost) / n
+            cost += (float(tok.sum()) + nsamp + (0 if self.sample == "uniform" else neval * node_cost)) / n
         self.cost += cost / self.Hkv
         self.steps += 1
         return torch.cat(out, 0)
