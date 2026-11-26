@@ -20,6 +20,29 @@ def sparsepage(rho, **kw):
     return lambda Hkv, Tmax: SparsePageCache(Hkv, Tmax, head_dim=R.hd, rho=rho, **kw)
 
 
+class QuestCache(SparsePageCache):
+    """Quest: pages ranked by the min/max bound alone. (cov=False with the bound is NOT Quest: q.mu <= max_k q.k <= ub,
+    so min(q.mu, ub) = q.mu and that ablation equals the mean-only score.) PyTorch reference path."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, cov=False, bound=True, use_kernel=False, **kw)
+
+    def page_scores(self, q):
+        p, qs = self.npg, self._q(q)
+        ub = (torch.einsum("hgd,hpd->hgp", qs.clamp_min(0), self.mx[:, :p].float())
+              + torch.einsum("hgd,hpd->hgp", qs.clamp_max(0), self.mn[:, :p].float())).amax(1)
+        ub[:, 0] = math.inf
+        return ub
+
+    def read_bits(self):
+        bits = super().read_bits()                       # counts mu + mx + mn; Quest stores mx, mn only
+        return bits - self.npg * 16 * self.D / (2 * self.D) / self.n if self.n else bits
+
+
+def quest(rho):
+    return lambda Hkv, Tmax: QuestCache(Hkv, Tmax, head_dim=R.hd, rho=rho)
+
+
 def tree(**kw):
     class T(Tree):
         def after_prefill(self, qm):
@@ -30,7 +53,9 @@ def tree(**kw):
 SCHEMES = {"exact": lambda: sparsepage(1.0), "sparsepage5": lambda: sparsepage(0.05), "sparsepage10": lambda: sparsepage(0.10),
            "sparsepage20": lambda: sparsepage(0.20), "sparsepage10-bound": lambda: sparsepage(0.10, cov=False),
            "sparsepage10-mean": lambda: sparsepage(0.10, cov=False, bound=False),
-           "tree-flat-r10": lambda: tree(rho=0.1), "tree-drop-r20": lambda: tree(rho=0.2, drop=True)}
+           "sparsepage10-est": lambda: sparsepage(0.10, bound=False), "quest5": lambda: quest(0.05), "quest10": lambda: quest(0.10), "quest20": lambda: quest(0.20),
+           "tree-flat-r10": lambda: tree(rho=0.1), "tree-drop-r20": lambda: tree(rho=0.2, drop=True),
+           "tree-flat-r20": lambda: tree(rho=0.2), "tree-drop-r10": lambda: tree(rho=0.1, drop=True)}
 ORDER = os.environ.get("SPARSEPAGE_SCHEMES", "exact,sparsepage5,sparsepage10,sparsepage20,sparsepage10-bound,sparsepage10-mean").split(",")
 tag = MODEL.rstrip("/").split("/")[-1].lower()
 out_p = os.environ.get("SPARSEPAGE_OUT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", tag, "ppl.jsonl"))

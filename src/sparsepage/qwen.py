@@ -28,6 +28,16 @@ class LinCache:
     def has_previous_state(self, layer_idx=None, state_idx=None):
         return self.layers[layer_idx].recurrent_states[0] is not None
 
+    # transformers >= 5.x: the Gated DeltaNet forward reads the states through these
+    def get_conv_state(self, layer_idx, state_idx=0):
+        return self.layers[layer_idx].conv_states[0]
+
+    def get_recurrent_state(self, layer_idx, state_idx=0):
+        return self.layers[layer_idx].recurrent_states[0]
+
+    def is_recording_past(self, layer_idx=None):
+        return False
+
     def update_conv_state(self, s, layer_idx, conv_kernel_size=None, **kw):
         lay = self.layers[layer_idx]
         if conv_kernel_size is None:                               # older transformers API
