@@ -1,0 +1,195 @@
+"""End-to-end perplexity of SparsePage (and Quest / ablations / clustered pages) inside EVERY full-attention layer of any
+Hugging Face decoder whose attention goes through transformers' AttentionInterface (dense models: Llama, Qwen3, Mistral...).
+
+Protocol (decode-equivalent, one forward pass per (document, scheme)): the first L - N tokens are the prefill; each of the
+last N query positions t attends, in every full-attention layer, exactly as a decode step with t + 1 cached tokens would:
+pages = 128-token pages older than the exact window (npg = (t + 1 - 128) // 128, the window is [npg*128, t]), page 0
+(sinks) always opened, the top m = ceil(rho * npg) pages per KV head (shared by its GQA group, max over the group's query
+heads) read exactly, the rest dropped. Keys/values of the scored positions themselves come from the layers below, which
+already attended sparsely. Summaries and scores are those of src/sparsepage/summaries.py (any GQA group size).
+Clustered pages: the prefill's pages 1 .. Pp-1 are regrouped per KV head into balanced 128-token clusters in the query
+metric E[q q^T]^(1/2) of the prefill's queries (src/sparsepage/clustered.py); later pages stay contiguous.
+
+Schemes: exact, check (rho = 1 through the masked path; must equal exact), sparsepage5/10/20, sparsepage10-est (no bound),
+sparsepage10-mean, quest5/10/20 (bound alone), clustered10/20.
+Texts: prose (WikiText-2) and code (transformers sources), the same windows as experiments/eval_ppl.py.
+    python experiments/eval_dense.py --model <id or dir> [--lens 16384,32768 --ndoc 6 --n 256 --schemes ...] --out f.jsonl"""
+import argparse, json, math, os, sys, time
+
+import torch
+import transformers
+from transformers import AutoConfig, AutoTokenizer, AttentionInterface
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
+from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+from sparsepage.summaries import PAGE, RK, SIG, summarize
+from sparsepage.clustered import balanced_kmeans
+from sparsepage.qwen import code_text, doc_windows, prose_text, resolve_model
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--model", required=True)
+ap.add_argument("--out", required=True)
+ap.add_argument("--lens", default="16384,32768")
+ap.add_argument("--ndoc", type=int, default=6)
+ap.add_argument("--n", type=int, default=256)
+ap.add_argument("--srcs", default="prose,code")
+ap.add_argument("--schemes", default="exact,check,sparsepage5,sparsepage10,sparsepage20,sparsepage10-est,sparsepage10-mean,"
+                                     "quest5,quest10,quest20,clustered10,clustered20")
+ap.add_argument("--qchunk", type=int, default=128)
+args = ap.parse_args()
+dev = "cuda"
+WIN = PAGE
+CFG = {"check": (1.0, "full", False), "sparsepage5": (.05, "full", False), "sparsepage10": (.10, "full", False),
+       "sparsepage20": (.20, "full", False), "sparsepage10-est": (.10, "est", False), "sparsepage10-mean": (.10, "mean", False),
+       "quest5": (.05, "quest", False), "quest10": (.10, "quest", False), "quest20": (.20, "quest", False),
+       "clustered10": (.10, "full", True), "clustered20": (.20, "full", True)}
+STATE = {"scheme": "exact", "bits": []}
+FULL = set()
+
+
+def page_layout(k, q, P0, clustered):
+    """k (T, Hkv, D), q (T, Hq, D) -> perm (Hkv, Tp) token order (pages = consecutive runs of PAGE), page of each token
+    (Hkv, T) (-1 = not in a complete page), number of complete pages."""
+    T, Hkv, D = k.shape
+    npg_all = T // PAGE
+    Tp = npg_all * PAGE
+    perm = torch.arange(Tp, device=dev).repeat(Hkv, 1)
+    Pp = max(0, (P0 - WIN) // PAGE)                                  # pages summarized at the end of the prefill
+    if clustered and Pp >= 3:
+        G = q.shape[1] // Hkv
+        for h in range(Hkv):
+            x = q[:P0:4, h * G:(h + 1) * G].reshape(-1, D)
+            w, U = torch.linalg.eigh(x.T @ x / len(x))
+            QM = U @ torch.diag(w.clamp_min(0).sqrt()) @ U.T
+            a, b = PAGE, Pp * PAGE
+            lab = balanced_kmeans(k[a:b, h] @ QM, Pp - 1, PAGE, seed=h)
+            perm[h, a:b] = torch.argsort(lab, stable=True) + a
+    page_of = torch.full((Hkv, T), -1, dtype=torch.long, device=dev)
+    page_of.scatter_(1, perm, (torch.arange(Tp, device=dev) // PAGE).repeat(Hkv, 1))
+    return perm, page_of, npg_all
+
+
+def sparse_attention(name, q, k, v, scale, P0):
+    """q (E, Hq, D), k, v (T, Hkv, D) fp32; the E queries are the last E positions. Returns (E, Hq, D), mean bits."""
+    E, Hq, D = q.shape
+    T, Hkv, _ = k.shape
+    G = Hq // Hkv
+    rho, mode, clustered = CFG[name]
+    qall = STATE["qall"]
+    perm, page_of, npg_all = page_layout(k, qall, P0, clustered)
+    kp = torch.stack([k[perm[h], h] for h in range(Hkv)], 1)        # (Tp, Hkv, D) pages in storage order
+    s = summarize(kp)                                                 # (Hkv, P, ...)
+    t = torch.arange(T, device=dev)
+    out = torch.empty_like(q)
+    bits = []
+    summ = 16 * D * (RK + 3) + 32 * (RK + 1) if mode != "quest" else 16 * D * 2
+    for e0 in range(0, E, args.qchunk):
+        e1 = min(E, e0 + args.qchunk)
+        qpos = torch.arange(T - E + e0, T - E + e1, device=dev)
+        n = qpos + 1
+        npg = torch.clamp((n - WIN) // PAGE, min=0)                   # (e,)
+        m = torch.minimum(npg, torch.clamp(torch.ceil(rho * npg).long(), min=1))
+        live = t[None] <= qpos[:, None]
+        win = (t[None] >= (npg * PAGE)[:, None]) & live               # exact window
+        pidx = torch.arange(npg_all, device=dev)
+        valid = pidx[None] < npg[:, None]                              # (e, P)
+        for h in range(Hkv):
+            qh = q[e0:e1, h * G:(h + 1) * G].transpose(0, 1) * scale   # (G, e, D) scaled
+            mu, lr = s["mu"][h], s["lamres"][h]
+            if mode == "quest":
+                sc = qh.clamp_min(0) @ s["mx"][h].T + qh.clamp_max(0) @ s["mn"][h].T
+            else:
+                sc = qh @ mu.T                                          # (G, e, P)
+                if mode in ("full", "est"):
+                    z = torch.einsum("ged,prd->gepr", qh, s["U"][h])
+                    qn2 = (qh * qh).sum(-1)[..., None]
+                    quad = (lr[None, None, :, :RK] * z * z).sum(-1) + lr[None, None, :, RK] * (qn2 - (z * z).sum(-1))
+                    sc = sc + SIG / 2 * quad
+                if mode == "full":
+                    ub = qh.clamp_min(0) @ s["mx"][h].T + qh.clamp_max(0) @ s["mn"][h].T
+                    sc = torch.minimum(sc, ub)
+            sc = sc.amax(0)                                             # (e, P) max over the GQA group
+            sc[:, 0] = math.inf
+            sc = sc.masked_fill(~valid, -math.inf)
+            order = sc.argsort(-1, descending=True)
+            rank = torch.empty_like(order).scatter_(1, order, torch.arange(npg_all, device=dev).expand_as(order))
+            psel = (rank < m[:, None]) & valid                          # (e, P)
+            po = page_of[h]
+            tsel = torch.where(po[None] >= 0, psel.gather(1, po.clamp_min(0)[None].expand(e1 - e0, -1)), False)
+            mask = (tsel | win) & live
+            lg = (qh @ k[:, h].T).masked_fill(~mask[None], -math.inf)   # (G, e, T)
+            out[e0:e1, h * G:(h + 1) * G] = (torch.softmax(lg, -1) @ v[:, h]).transpose(0, 1)
+            nread = mask.sum(-1).float()
+            bits.append((nread * 2 * 16 * D + npg * summ) / (2 * D * n))
+    return out, float(torch.cat(bits).float().mean())
+
+
+def e2e_attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, is_causal=None, **kw):
+    out, w = sdpa_attention_forward(module, query, key, value, attention_mask, dropout=dropout, scaling=scaling,
+                                    is_causal=is_causal, **kw)
+    i = getattr(module, "layer_idx", None)
+    name = STATE["scheme"]
+    E = args.n
+    if name == "exact" or i not in FULL or query.shape[2] < E + 1 or key.shape[2] != query.shape[2]:
+        return out, w
+    scale = float(scaling if scaling is not None else query.shape[-1] ** -0.5)
+    Hq, Hkv = query.shape[1], key.shape[1]
+    STATE["qall"] = query[0].float().transpose(0, 1)                  # (T, Hq, D) for the query metric
+    q = query[0, :, -E:].float().transpose(0, 1).contiguous()
+    k = key[0].float().transpose(0, 1).contiguous()
+    v = value[0].float().transpose(0, 1).contiguous()
+    o, b = sparse_attention(name, q, k, v, scale, k.shape[0] - E)   # prefill = positions before the sparse ones
+    STATE["bits"].append(b)
+    out = out.clone()
+    out[0, -E:] = o.to(out.dtype)
+    return out, w
+
+
+AttentionInterface.register("sp", e2e_attention)
+AttentionMaskInterface.register("sp", sdpa_mask)
+
+
+def main():
+    path = resolve_model(args.model)
+    cfg = AutoConfig.from_pretrained(path)
+    tcfg = getattr(cfg, "text_config", cfg)
+    cls = getattr(transformers, cfg.architectures[0])
+    model = cls.from_pretrained(path, dtype=torch.bfloat16, attn_implementation="sp", device_map=dev).eval()
+    tok = AutoTokenizer.from_pretrained(path)
+    types = list(getattr(tcfg, "layer_types", None) or ["full_attention"] * tcfg.num_hidden_layers)
+    FULL.update(i for i, x in enumerate(types) if x == "full_attention")
+    print(f"{args.model}: {len(types)} layers, sparse in {len(FULL)}; heads {tcfg.num_attention_heads}/"
+          f"{tcfg.num_key_value_heads}", flush=True)
+    done = set()
+    if os.path.exists(args.out):
+        done = {(r["src"], r["L"], r["doc"], r["scheme"]) for r in map(json.loads, open(args.out))}
+    E = args.n
+    for src in args.srcs.split(","):
+        text = prose_text() if src == "prose" else code_text()
+        for L in [int(x) for x in args.lens.split(",")]:
+            for d, ids in enumerate(doc_windows(tok, text, L, args.ndoc, seed=L)):
+                x = torch.tensor(ids, device=dev)[None]
+                tgt = x[0, L - E:]
+                for sch in args.schemes.split(","):
+                    if (src, L, d, sch) in done:
+                        continue
+                    STATE.update(scheme=sch, bits=[])
+                    t0 = time.time()
+                    with torch.no_grad():
+                        lg = model(input_ids=x[:, :L - 1], logits_to_keep=E - 1, use_cache=False).logits[0].float()
+                    nll_tok = torch.nn.functional.cross_entropy(lg, tgt[1:], reduction="none")
+                    r = dict(src=src, L=L, doc=d, scheme=sch, nll=float(nll_tok.mean()),
+                             nll_tok=[float(v) for v in nll_tok], read_bits=sum(STATE["bits"]) / max(len(STATE["bits"]), 1)
+                             if STATE["bits"] else 16.0, sec=round(time.time() - t0, 1))
+                    with open(args.out, "a") as f:
+                        f.write(json.dumps(r) + "\n")
+                    print(f"{src} L={L} doc{d} {sch:18s} PPL {math.exp(r['nll']):8.4f} bits {r['read_bits']:.2f} "
+                          f"({r['sec']}s)", flush=True)
+                    del lg
+                    torch.cuda.empty_cache()
+    print("DENSE_DONE")
+
+
+if __name__ == "__main__":
+    main()
