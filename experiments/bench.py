@@ -53,9 +53,28 @@ def graph_ms(f, calls=8):
     return timed(g.replay) / calls
 
 
+from torch.nn.attention import SDPBackend, sdpa_kernel
+import torch.nn.functional as F
+
+BACKENDS = {"flash": SDPBackend.FLASH_ATTENTION, "cudnn": SDPBackend.CUDNN_ATTENTION, "efficient": SDPBackend.EFFICIENT_ATTENTION}
+
 rows = []
 for T in CTX:
     K, V, q = synth(T)
+    Kt, Vt = K.permute(1, 0, 2)[None].contiguous(), V.permute(1, 0, 2)[None].contiguous()   # (1, Hkv, T, D)
+    qt = q.to(torch.bfloat16).view(1, HKV * 4, 1, D)
+    for name, be in BACKENDS.items():                    # standard full decode attention over the whole cache
+        def f(be=be):
+            with sdpa_kernel(be):
+                return F.scaled_dot_product_attention(qt, Kt, Vt, enable_gqa=True)
+        try:
+            row = dict(T=T, Hkv=HKV, D=D, baseline=f"sdpa-{name}", ms_eager=timed(f), ms_graph_per_call=graph_ms(f))
+        except Exception as e:
+            print(f"T={T:8d} sdpa-{name}: unavailable ({type(e).__name__})", flush=True)
+            continue
+        rows.append(row)
+        print(f"T={T:8d} sdpa-{name:9s} eager {row['ms_eager'] * 1e3:8.1f} us  graph/call {row['ms_graph_per_call'] * 1e3:8.1f} us", flush=True)
+    del Kt, Vt
     for rho in [1.0] + RHOS:
         c = SparsePageCache(HKV, T + 256, head_dim=D, rho=rho)
         c.prefill(K, V)

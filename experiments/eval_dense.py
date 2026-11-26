@@ -26,7 +26,7 @@ from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from sparsepage.summaries import PAGE, RK, SIG, summarize
-from sparsepage.clustered import balanced_kmeans
+from sparsepage.clustered import balanced_kmeans, balanced_kmeans_batched
 from sparsepage.qwen import code_text, doc_windows, prose_text, resolve_model
 
 ap = argparse.ArgumentParser()
@@ -70,13 +70,21 @@ def page_layout(k, q, P0, clustered):
     Pp = max(0, (P0 - WIN) // PAGE)                                  # pages summarized at the end of the prefill
     if clustered and Pp >= 3:
         G = q.shape[1] // Hkv
+        a, b = PAGE, Pp * PAGE
+        it = os.environ.get("GLANCE_CLUSTER")                     # "iters,rounds": batched over heads; unset = per-head 8,4
+        Xs = []
         for h in range(Hkv):
             x = q[:P0:4, h * G:(h + 1) * G].reshape(-1, D)
             w, U = torch.linalg.eigh(x.T @ x / len(x))
             QM = U @ torch.diag(w.clamp_min(0).sqrt()) @ U.T
-            a, b = PAGE, Pp * PAGE
-            lab = balanced_kmeans(k[a:b, h] @ QM, Pp - 1, PAGE, seed=h)
-            perm[h, a:b] = torch.argsort(lab, stable=True) + a
+            Xs.append(k[a:b, h] @ QM)
+            if not it:
+                lab = balanced_kmeans(Xs[-1], Pp - 1, PAGE, seed=h)
+                perm[h, a:b] = torch.argsort(lab, stable=True) + a
+        if it:
+            i_, r_ = map(int, it.split(","))
+            lab = balanced_kmeans_batched(torch.stack(Xs), Pp - 1, PAGE, iters=i_, rounds=r_)
+            perm[:, a:b] = torch.argsort(lab, dim=1, stable=True) + a
     page_of = torch.full((Hkv, T), -1, dtype=torch.long, device=dev)
     page_of.scatter_(1, perm, (torch.arange(Tp, device=dev) // PAGE).repeat(Hkv, 1))
     return perm, page_of, npg_all

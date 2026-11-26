@@ -66,3 +66,47 @@ class ClusteredPageCache(SparsePageCache):
         self.mu[:, 1:self.npg], self.U[:, 1:self.npg] = s["mu"].half(), s["U"].half()
         self.lamres[:, 1:self.npg] = s["lamres"]
         self.mx[:, 1:self.npg], self.mn[:, 1:self.npg] = s["mx"].half(), s["mn"].half()
+
+
+def balanced_kmeans_batched(X, k, cap, iters=2, rounds=2, seed=0):
+    """All KV heads at once: X (H, N, D), N = k * cap -> labels (H, N) with exactly cap tokens per cluster and head.
+    Same algorithm as balanced_kmeans; one launch sequence for every head instead of a Python loop per head."""
+    H, N, D = X.shape
+    g = torch.Generator(device=X.device).manual_seed(seed)
+    C = torch.stack([X[h, torch.randperm(N, generator=g, device=X.device)[:k]] for h in range(H)])
+    x2 = (X * X).sum(-1, keepdim=True)
+    off = (torch.arange(H, device=X.device) * k)[:, None]
+
+    def dist(C):
+        return x2 - 2 * X @ C.transpose(1, 2) + (C * C).sum(-1)[:, None]
+
+    def centroids(lab, C):
+        S = torch.zeros(H * k, D, device=X.device).index_add_(0, (lab + off).flatten(), X.reshape(-1, D))
+        cnt = torch.bincount((lab + off).flatten(), minlength=H * k).float()
+        Cn = C.reshape(-1, D).clone()
+        keep = cnt > 0
+        Cn[keep] = S[keep] / cnt[keep, None]
+        return Cn.view(H, k, D)
+
+    for _ in range(iters):
+        C = centroids(dist(C).argmin(-1), C)
+    for _ in range(max(rounds, 1)):
+        d = dist(C).reshape(H * N, k)
+        hidx = torch.arange(H, device=X.device).repeat_interleave(N)
+        lab = torch.full((H * N,), -1, dtype=torch.long, device=X.device)
+        room = torch.full((H * k,), cap, dtype=torch.long, device=X.device)
+        while (lab < 0).any():
+            un = (lab < 0).nonzero()[:, 0]
+            du = d[un].masked_fill(room.view(H, k)[hidx[un]] == 0, float("inf"))
+            dm, ch = du.min(-1)
+            gch = ch + hidx[un] * k
+            o = torch.argsort(gch.double() * 1e12 + dm.double().clamp(-1e11, 1e11))
+            un, ch, gch = un[o], ch[o], gch[o]
+            start = torch.searchsorted(gch, gch)
+            ok = (torch.arange(len(gch), device=X.device) - start) < room[gch]
+            lab[un[ok]] = ch[ok]
+            room -= torch.bincount(gch[ok], minlength=H * k)
+        lab = lab.view(H, N)
+        C = centroids(lab, C)
+    assert (torch.stack([torch.bincount(lab[h], minlength=k) for h in range(H)]) == cap).all()
+    return lab
