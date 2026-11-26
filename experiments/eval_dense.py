@@ -206,7 +206,8 @@ def niah_trials(tok, text, L, n_trials, depths, nkeys, seed):
                 ids += body[last:p_] + at[p_]
                 last = p_
             ids += body[last:] + q
-            out.append((d, i, ids + a, len(a)))
+            na = len(a) - (tok.decode(a[:1]) == " ")          # score the digits only: a bare leading space is formatting
+            out.append((d, i, ids + a, na))
     return out
 
 
@@ -232,7 +233,7 @@ def main():
         for d, i, ids, na in trials:
             x = torch.tensor(ids, device=dev)[None]
             for sch in args.schemes.split(","):
-                if ("niah", L, f"{d}-{i}", sch) in done:
+                if ("niah2", L, f"{d}-{i}", sch) in done:
                     continue
                 STATE.update(scheme=sch, bits=[])
                 with torch.no_grad():
@@ -241,7 +242,7 @@ def main():
                 pred = lg.argmax(-1)
                 ok = bool((pred[-na:] == tgt[-na:]).all())
                 lp = float(torch.log_softmax(lg[-na:], -1).gather(1, tgt[-na:, None]).sum())
-                r = dict(src="niah", L=L, doc=f"{d}-{i}", depth=d, scheme=sch, correct=ok, ans_logprob=lp, nkeys=args.nkeys,
+                r = dict(src="niah2", L=L, doc=f"{d}-{i}", depth=d, scheme=sch, correct=ok, ans_logprob=lp, nkeys=args.nkeys,
                          read_bits=sum(STATE["bits"]) / max(len(STATE["bits"]), 1) if STATE["bits"] else 16.0)
                 with open(args.out, "a") as f:
                     f.write(json.dumps(r) + "\n")
