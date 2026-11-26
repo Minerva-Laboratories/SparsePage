@@ -11,6 +11,7 @@ Per decode step and KV head (shared by its GQA group, max of the query heads' es
 (flat) or the parents' first and only the children of the Pp heaviest parents (tree); open nodes by estimated mass until
 rho of the region's tokens; opened tokens are read exactly, unopened nodes contribute their summary, unopened parents
 their parent summary. 'drop' = the same opening, unopened nodes dropped (SparsePage's choice, on contiguous pages).
+'contig' = nodes are contiguous runs of 64 tokens instead of k-means clusters (control for clustering vs node size).
 compute() = (exact tokens + node evaluations x (4 + 2r)/2 token-equivalents) / context, averaged over steps."""
 import math
 import torch
@@ -70,13 +71,13 @@ def summarize(st, q, s):
 
 
 class Tree:
-    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, mode="flat", pp=6, drop=False, head_dim=256):
+    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, mode="flat", pp=6, drop=False, head_dim=256, contig=False):
         self.Hkv, self.dev = Hkv, device
         self.kraw = torch.zeros(Tmax, Hkv, head_dim, dtype=torch.bfloat16, device=device)
         self.vraw = torch.zeros_like(self.kraw)
         self.n = 0
         self.scale = head_dim ** -0.5
-        self.rho, self.mode, self.pp, self.drop = rho, mode, pp, drop
+        self.rho, self.mode, self.pp, self.drop, self.contig = rho, mode, pp, drop, contig
         self.name = f"tree {mode} rho={rho}" + (" drop" if drop else "")
         self.cost, self.steps = 0.0, 0
 
@@ -103,7 +104,7 @@ class Tree:
             w, U = torch.linalg.eigh(qm[h].float())
             QM = U @ torch.diag(w.clamp_min(0).sqrt()) @ U.T
             Xq = K @ QM
-            lab = kmeans(Xq, self.nb, seed=h)
+            lab = (torch.arange(len(Xq), device=Xq.device) // NODE) if self.contig else kmeans(Xq, self.nb, seed=h)
             cnt = torch.bincount(lab, minlength=self.nb)
             cent = torch.zeros(self.nb, D, device=K.device).index_add_(0, lab, Xq) / cnt.clamp_min(1)[:, None].float()
             cent[cnt == 0] = 1e6

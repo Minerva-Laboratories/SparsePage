@@ -8,6 +8,7 @@ import torch
 
 from sparsepage import SparsePageCache
 from sparsepage.qwen import DEV, Runner, code_text, doc_windows, prose_text
+from sparsepage.clustered import ClusteredPageCache
 from sparsepage.research.tree import Tree
 
 MODEL = os.environ.get("SPARSEPAGE_MODEL", "Qwen/Qwen3.5-9B")
@@ -43,6 +44,10 @@ def quest(rho):
     return lambda Hkv, Tmax: QuestCache(Hkv, Tmax, head_dim=R.hd, rho=rho)
 
 
+def clustered(rho, **kw):
+    return lambda Hkv, Tmax: ClusteredPageCache(Hkv, Tmax, head_dim=R.hd, rho=rho, **kw)
+
+
 def tree(**kw):
     class T(Tree):
         def after_prefill(self, qm):
@@ -55,7 +60,11 @@ SCHEMES = {"exact": lambda: sparsepage(1.0), "sparsepage5": lambda: sparsepage(0
            "sparsepage10-mean": lambda: sparsepage(0.10, cov=False, bound=False),
            "sparsepage10-est": lambda: sparsepage(0.10, bound=False), "quest5": lambda: quest(0.05), "quest10": lambda: quest(0.10), "quest20": lambda: quest(0.20),
            "tree-flat-r10": lambda: tree(rho=0.1), "tree-drop-r20": lambda: tree(rho=0.2, drop=True),
-           "tree-flat-r20": lambda: tree(rho=0.2), "tree-drop-r10": lambda: tree(rho=0.1, drop=True)}
+           "tree-flat-r20": lambda: tree(rho=0.2), "tree-drop-r10": lambda: tree(rho=0.1, drop=True),
+           "tree-contig-drop-r10": lambda: tree(rho=0.1, drop=True, contig=True),
+           "tree-contig-drop-r20": lambda: tree(rho=0.2, drop=True, contig=True),
+           "clustered5": lambda: clustered(0.05), "clustered10": lambda: clustered(0.10), "clustered20": lambda: clustered(0.20),
+           "clustered-exact": lambda: clustered(1.0)}
 ORDER = os.environ.get("SPARSEPAGE_SCHEMES", "exact,sparsepage5,sparsepage10,sparsepage20,sparsepage10-bound,sparsepage10-mean").split(",")
 tag = MODEL.rstrip("/").split("/")[-1].lower()
 out_p = os.environ.get("SPARSEPAGE_OUT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", tag, "ppl.jsonl"))
