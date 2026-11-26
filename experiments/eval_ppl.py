@@ -64,7 +64,11 @@ SCHEMES = {"exact": lambda: sparsepage(1.0), "sparsepage5": lambda: sparsepage(0
            "tree-contig-drop-r10": lambda: tree(rho=0.1, drop=True, contig=True),
            "tree-contig-drop-r20": lambda: tree(rho=0.2, drop=True, contig=True),
            "clustered5": lambda: clustered(0.05), "clustered10": lambda: clustered(0.10), "clustered20": lambda: clustered(0.20),
-           "clustered-exact": lambda: clustered(1.0)}
+           "clustered-exact": lambda: clustered(1.0),
+           "sparsepage2": lambda: sparsepage(0.02),
+           "tree-flat-r02": lambda: tree(rho=0.02), "tree-drop-r02": lambda: tree(rho=0.02, drop=True),
+           "tree-contig-flat-r02": lambda: tree(rho=0.02, contig=True), "tree-contig-drop-r02": lambda: tree(rho=0.02, drop=True, contig=True),
+           "tree-flat-r05": lambda: tree(rho=0.05), "tree-drop-r05": lambda: tree(rho=0.05, drop=True)}
 ORDER = os.environ.get("SPARSEPAGE_SCHEMES", "exact,sparsepage5,sparsepage10,sparsepage20,sparsepage10-bound,sparsepage10-mean").split(",")
 tag = MODEL.rstrip("/").split("/")[-1].lower()
 out_p = os.environ.get("SPARSEPAGE_OUT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", tag, "ppl.jsonl"))
