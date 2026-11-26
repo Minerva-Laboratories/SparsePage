@@ -10,8 +10,10 @@ already attended sparsely. Summaries and scores are those of src/sparsepage/summ
 Clustered pages: the prefill's pages 1 .. Pp-1 are regrouped per KV head into balanced 128-token clusters in the query
 metric E[q q^T]^(1/2) of the prefill's queries (src/sparsepage/clustered.py); later pages stay contiguous.
 
-Schemes: exact, check (rho = 1 through the masked path; must equal exact), sparsepage5/10/20, sparsepage10-est (no bound),
-sparsepage10-mean, quest5/10/20 (bound alone), clustered10/20.
+Schemes: exact, check (rho = 1 through the masked path; must equal exact), sparsepage2/5/10/20, sparsepage10-est (no bound),
+sparsepage10-mean, quest5/10/20 (bound alone), clustered2/5/10/20; reviewer baselines at 10% (see CFG): oracle page max,
+oracle page log-mass, diagonal second cumulant, EntmaxKV-style diagonal Gaussian page max.
+--task niah: RULER-style multikey needle retrieval (greedy exact match of the answer through the cache, one forward).
 Texts: prose (WikiText-2) and code (transformers sources), the same windows as experiments/eval_ppl.py.
     python experiments/eval_dense.py --model <id or dir> [--lens 16384,32768 --ndoc 6 --n 256 --schemes ...] --out f.jsonl"""
 import argparse, json, math, os, sys, time
@@ -37,13 +39,23 @@ ap.add_argument("--srcs", default="prose,code")
 ap.add_argument("--schemes", default="exact,check,sparsepage5,sparsepage10,sparsepage20,sparsepage10-est,sparsepage10-mean,"
                                      "quest5,quest10,quest20,clustered10,clustered20")
 ap.add_argument("--qchunk", type=int, default=128)
+ap.add_argument("--task", default="ppl", choices=["ppl", "niah"])
+ap.add_argument("--nkeys", type=int, default=4, help="niah: needles per context (one is asked; the others are distractors)")
+ap.add_argument("--depths", default="0.1,0.3,0.5,0.7,0.9")
 args = ap.parse_args()
-dev = "cuda"
+dev = os.environ.get("DENSE_DEVICE", "cuda")
 WIN = PAGE
 CFG = {"check": (1.0, "full", False), "sparsepage5": (.05, "full", False), "sparsepage10": (.10, "full", False),
        "sparsepage20": (.20, "full", False), "sparsepage10-est": (.10, "est", False), "sparsepage10-mean": (.10, "mean", False),
        "quest5": (.05, "quest", False), "quest10": (.10, "quest", False), "quest20": (.20, "quest", False),
-       "clustered10": (.10, "full", True), "clustered20": (.20, "full", True)}
+       "clustered10": (.10, "full", True), "clustered20": (.20, "full", True),
+       "clustered5": (.05, "full", True), "clustered2": (.02, "full", True), "sparsepage2": (.02, "full", False),
+       # reviewer baselines at 10%: exact page max (oracle, CVSA-style), exact page log-mass (oracle upper bound for any
+       # mass score), diagonal second cumulant (our estimate with a diagonal covariance), EntmaxKV-style diagonal Gaussian
+       # page-max estimate mu + z sigma (z = Phi^-1(1 - 1/(PAGE+1)) = 2.42, softmax-adapted)
+       "oracle-max10": (.10, "omax", False), "oracle-mass10": (.10, "omass", False), "diag10": (.10, "diag", False),
+       "gaussmax10": (.10, "gmax", False), "clustered-oracle-mass10": (.10, "omass", True)}
+ZMAX = 2.42
 STATE = {"scheme": "exact", "bits": []}
 FULL = set()
 
@@ -80,6 +92,8 @@ def sparse_attention(name, q, k, v, scale, P0):
     perm, page_of, npg_all = page_layout(k, qall, P0, clustered)
     kp = torch.stack([k[perm[h], h] for h in range(Hkv)], 1)        # (Tp, Hkv, D) pages in storage order
     s = summarize(kp)                                                 # (Hkv, P, ...)
+    if mode in ("diag", "gmax"):
+        s["var"] = kp.view(-1, PAGE, Hkv, D).var(1, unbiased=False).permute(1, 0, 2)    # (Hkv, P, D)
     t = torch.arange(T, device=dev)
     out = torch.empty_like(q)
     bits = []
@@ -99,6 +113,12 @@ def sparse_attention(name, q, k, v, scale, P0):
             mu, lr = s["mu"][h], s["lamres"][h]
             if mode == "quest":
                 sc = qh.clamp_min(0) @ s["mx"][h].T + qh.clamp_max(0) @ s["mn"][h].T
+            elif mode in ("omax", "omass"):
+                lgp = (qh @ kp[:, h].T).view(G, e1 - e0, npg_all, PAGE)
+                sc = lgp.amax(-1) if mode == "omax" else torch.logsumexp(lgp, -1)
+            elif mode in ("diag", "gmax"):
+                qv = (qh * qh) @ s["var"][h].T                            # (G, e, P) = sum_d q_d^2 var_d
+                sc = qh @ mu.T + (SIG / 2 * qv if mode == "diag" else ZMAX * qv.clamp_min(0).sqrt())
             else:
                 sc = qh @ mu.T                                          # (G, e, P)
                 if mode in ("full", "est"):
@@ -150,6 +170,46 @@ AttentionInterface.register("sp", e2e_attention)
 AttentionMaskInterface.register("sp", sdpa_mask)
 
 
+WORDS = ("amber anchor apple arrow aspen badger banjo basil beacon birch bison blossom cactus canyon cedar cobalt comet "
+         "copper coral cricket crystal dahlia delta desert dragon ember falcon fern fjord garnet glacier granite harbor "
+         "hazel heron indigo iris jasper juniper kestrel lagoon lantern lemon lilac lotus magnet maple marble meadow "
+         "mercury nectar nickel oasis olive onyx orchid otter panda pebble pepper pine plum quartz raven reef saffron "
+         "sapphire spruce summit tango thistle tiger topaz tulip velvet violet walnut willow zephyr").split()
+
+
+def niah_trials(tok, text, L, n_trials, depths, nkeys, seed):
+    """RULER-style multikey needle in a haystack: nkeys needles 'One of the special magic numbers for <key> is: <7
+    digits>.' at random depths (the asked one at the given depth), WikiText-2 prose as the haystack, the question at the
+    end. Returns (ids, answer token span) per trial; the answer is scored by greedy exact match through the cache."""
+    import random
+    rng = random.Random(seed)
+    hay = tok(text[: 6 * L * (n_trials + 2)], add_special_tokens=False)["input_ids"]
+    out = []
+    for d in depths:
+        for i in range(n_trials):
+            keys = rng.sample(WORDS, nkeys)
+            nums = [str(rng.randint(1000000, 9999999)) for _ in keys]
+            needles = [tok(f" One of the special magic numbers for {k} is: {n}. ", add_special_tokens=False)["input_ids"]
+                       for k, n in zip(keys, nums)]
+            q = tok(f"\nWhat is the special magic number for {keys[0]} mentioned in the provided text? "
+                    f"The special magic number for {keys[0]} mentioned in the provided text is", add_special_tokens=False)["input_ids"]
+            a = tok(" " + nums[0], add_special_tokens=False)["input_ids"]
+            nh = L - len(q) - len(a) - sum(map(len, needles))
+            s0 = rng.randrange(0, len(hay) - nh)
+            body = hay[s0:s0 + nh]
+            at = {int(d * nh): needles[0]}                       # the asked needle at depth d, distractors at random
+            for nd in needles[1:]:
+                p_ = rng.randrange(0, nh)
+                at[p_] = at.get(p_, []) + nd
+            ids, last = [], 0
+            for p_ in sorted(at):
+                ids += body[last:p_] + at[p_]
+                last = p_
+            ids += body[last:] + q
+            out.append((d, i, ids + a, len(a)))
+    return out
+
+
 def main():
     path = resolve_model(args.model)
     cfg = AutoConfig.from_pretrained(path)
@@ -165,6 +225,29 @@ def main():
     if os.path.exists(args.out):
         done = {(r["src"], r["L"], r["doc"], r["scheme"]) for r in map(json.loads, open(args.out))}
     E = args.n
+    if args.task == "niah":
+        trials = niah_trials(tok, prose_text(), [int(x) for x in args.lens.split(",")][0], args.ndoc,
+                             [float(x) for x in args.depths.split(",")], args.nkeys, seed=1)
+        L = len(trials[0][2])
+        for d, i, ids, na in trials:
+            x = torch.tensor(ids, device=dev)[None]
+            for sch in args.schemes.split(","):
+                if ("niah", L, f"{d}-{i}", sch) in done:
+                    continue
+                STATE.update(scheme=sch, bits=[])
+                with torch.no_grad():
+                    lg = model(input_ids=x[:, :-1], logits_to_keep=E - 1, use_cache=False).logits[0].float()
+                tgt = x[0, -(E - 1):]
+                pred = lg.argmax(-1)
+                ok = bool((pred[-na:] == tgt[-na:]).all())
+                lp = float(torch.log_softmax(lg[-na:], -1).gather(1, tgt[-na:, None]).sum())
+                r = dict(src="niah", L=L, doc=f"{d}-{i}", depth=d, scheme=sch, correct=ok, ans_logprob=lp, nkeys=args.nkeys,
+                         read_bits=sum(STATE["bits"]) / max(len(STATE["bits"]), 1) if STATE["bits"] else 16.0)
+                with open(args.out, "a") as f:
+                    f.write(json.dumps(r) + "\n")
+                print(f"niah L={L} depth {d} #{i} {sch:18s} {'OK ' if ok else 'BAD'} logp {lp:7.2f}", flush=True)
+        print("DENSE_DONE")
+        return
     for src in args.srcs.split(","):
         text = prose_text() if src == "prose" else code_text()
         for L in [int(x) for x in args.lens.split(",")]:
