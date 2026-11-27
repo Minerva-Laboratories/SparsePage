@@ -115,6 +115,21 @@ def analyse(layer, h, q, k, v, perm, needle_tok, G, layout, QM=None):
         nm.index_add_(2, tok_page[ids], pt[..., ids])
         nmass = nm[..., sel]                                         # (G, e, P-1)
         row["needle_mass"] = float(nmass.sum(-1).mean())             # how much this head looks at the needle
+    # effective sigma per page, sig_eff = 2 (L - q.mu) / q^T S q, binned by log2 of the quadratic term and by how far the page's
+    # top key stands out, z = (max q.k - q.mu) / sqrt(q^T S q). Cells: [n pages, sum K, sum v, n true-top-10% pages]
+    v_ = st["qSq"][..., sel].clamp_min(1e-6)
+    K_ = (L - sc["mean"])[..., sel]
+    z_ = (L - st["dom"] + math.log(PAGE) - sc["mean"])[..., sel] / v_.sqrt()
+    vb = torch.bucketize(v_.log2(), torch.arange(-3., 8., device=dev))            # 12 bins: <-3, [-3,-2) ... >= 7
+    zb = torch.bucketize(z_, torch.tensor([1.5, 2., 2.5, 3., 4., 6., 8.], device=dev))   # 8 bins
+    cell = (vb * 8 + zb).flatten()
+    tt = torch.zeros_like(v_).scatter_(-1, L[..., sel].topk(m, -1).indices, 1.).flatten()
+    g_ = torch.zeros(96, 4, device=dev)
+    g_[:, 0].index_add_(0, cell, torch.ones_like(tt))
+    g_[:, 1].index_add_(0, cell, K_.flatten())
+    g_[:, 2].index_add_(0, cell, v_.flatten())
+    g_[:, 3].index_add_(0, cell, tt)
+    row["sgrid"] = g_.tolist()
     for name, s_ in sc.items():
         top = s_[..., sel].topk(m, -1).indices
         row[f"rec_{name}"] = float(w.gather(-1, top).sum(-1).mean())
