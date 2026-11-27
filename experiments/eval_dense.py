@@ -56,10 +56,13 @@ CFG = {"check": (1.0, "full", False), "sparsepage5": (.05, "full", False), "spar
        "oracle-max10": (.10, "omax", False), "oracle-mass10": (.10, "omass", False), "diag10": (.10, "diag", False),
        "gaussmax10": (.10, "gmax", False), "clustered-oracle-mass10": (.10, "omass", True),
        # Granite diagnostics: larger variance weight; half the pages by the Glance score, half by the Quest bound
-       "sig1-10": (.10, "full", False, 1.0), "sig2-10": (.10, "full", False, 2.0), "union10": (.10, "union", False),
+       "sig1-10": (.10, "full", False, 1.0), "sig2-10": (.10, "full", False, 2.0), "clustered-sig1-10": (.10, "full", True, 1.0), "clustered-sig2-10": (.10, "full", True, 2.0), "union10": (.10, "union", False),
        "clustered-union10": (.10, "union", True),
        # layout ablation: diversity across heads without clustering, clustering without diversity
-       "shift10": (.10, "full", "shift"), "shared10": (.10, "full", "shared")}
+       "shift10": (.10, "full", "shift"), "shared10": (.10, "full", "shared"),
+       # bulk + outlier-key score (THEORY.md: lone peaks); replaces the inert Quest bound's mx/mn
+       "outlier10": (.10, "outl", False), "clustered-outlier10": (.10, "outl", True), "outlier20": (.20, "outl", False),
+       "clustered-outlier20": (.20, "outl", True), "outlier5": (.05, "outl", False), "clustered-outlier5": (.05, "outl", True)}
 ZMAX = 2.42
 STATE = {"scheme": "exact", "bits": []}
 PROBE = None          # dict layer -> list of (6, n) tensors when probing (set by drift.py)
@@ -123,12 +126,23 @@ def sparse_attention(name, q, k, v, scale, P0):
     perm, page_of, npg_all = page_layout(k, qall, P0, clustered)
     kp = torch.stack([k[perm[h], h] for h in range(Hkv)], 1)        # (Tp, Hkv, D) pages in storage order
     s = summarize(kp)                                                 # (Hkv, P, ...)
+    if mode == "outl":   # bulk + one outlier key per page: the key farthest from the page mean in the query metric
+        Gq = Hq // Hkv
+        kos = []
+        for h in range(Hkv):
+            xq = qall[:k.shape[0] - E:4, h * Gq:(h + 1) * Gq].reshape(-1, D)
+            w_, U_ = torch.linalg.eigh((xq.T @ xq / len(xq)).cpu())
+            Mh = (U_ @ torch.diag(w_.clamp_min(0).sqrt()) @ U_.T).to(dev)
+            xk = kp[:, h].view(-1, PAGE, D)
+            dv = ((xk - s["mu"][h][:, None]) @ Mh).norm(dim=-1)
+            kos.append(xk.gather(1, dv.argmax(1)[:, None, None].expand(-1, 1, D))[:, 0])
+        s["ko"] = torch.stack(kos)                                    # (Hkv, P, D)
     if mode in ("diag", "gmax"):
         s["var"] = kp.view(-1, PAGE, Hkv, D).var(1, unbiased=False).permute(1, 0, 2)    # (Hkv, P, D)
     t = torch.arange(T, device=dev)
     out = torch.empty_like(q)
     bits = []
-    summ = 16 * D * (RK + 3) + 32 * (RK + 1) if mode != "quest" else 16 * D * 2
+    summ = 16 * D * (RK + 3) + 32 * (RK + 1) if mode != "quest" else 16 * D * 2   # outl: mx/mn replaced by one key (fewer bits; counted as full here)
     for e0 in range(0, E, args.qchunk):
         e1 = min(E, e0 + args.qchunk)
         qpos = torch.arange(T - E + e0, T - E + e1, device=dev)
@@ -152,11 +166,13 @@ def sparse_attention(name, q, k, v, scale, P0):
                 sc = qh @ mu.T + (SIG / 2 * qv if mode == "diag" else ZMAX * qv.clamp_min(0).sqrt())
             else:
                 sc = qh @ mu.T                                          # (G, e, P)
-                if mode in ("full", "est", "union"):
+                if mode in ("full", "est", "union", "outl"):
                     z = torch.einsum("ged,prd->gepr", qh, s["U"][h])
                     qn2 = (qh * qh).sum(-1)[..., None]
                     quad = (lr[None, None, :, :RK] * z * z).sum(-1) + lr[None, None, :, RK] * (qn2 - (z * z).sum(-1))
                     sc = sc + sig / 2 * quad
+                if mode == "outl":
+                    sc = torch.logaddexp(sc + math.log((PAGE - 1) / PAGE), qh @ s["ko"][h].T - math.log(PAGE))
                 if mode == "union":                                      # rank r = min(rank by est, rank by ub)
                     ub = qh.clamp_min(0) @ s["mx"][h].T + qh.clamp_max(0) @ s["mn"][h].T
                     sc = torch.stack([sc, ub])                              # (2, G, e, P)

@@ -3,12 +3,12 @@ head attends to the needle, and the cumulant diagnostics.  python experiments/su
 import json, sys
 from collections import defaultdict
 
-NAMES = ["mean", "diag", "lr", "glance", "full", "quest", "oracle"]
+NAMES = ["mean", "diag", "lr", "glance", "lrM", "glanceM", "glanceO", "full", "quest", "oracle"]
 for path in sys.argv[1:]:
     rows = [json.loads(l) for l in open(path)]
     ob = [r for r in rows if r.get("kind") == "obj"]
     blk = [r for r in rows if r.get("kind") == "block"]
-    rows = [r for r in rows if r.get("kind") not in ("obj", "block")]
+    rows = [r for r in rows if r.get("kind") not in ("obj", "block", "kstat")]
     if blk:
         print("   block level (heads through o_proj): per-head err | block err | ratio | token coverage | head-pair Jaccard")
         for lay in ("contig", "cluster"):
@@ -41,6 +41,7 @@ for path in sys.argv[1:]:
             ex = (f" | group sel: out err {sum(r[f'oerr_{n}'] for r in R) / len(R):.3f}, mass lost "
                   f"{sum(r[f'lost_{n}'] for r in R) / len(R):.3f}" + (f", p90 {avg_(f'oerr90_{n}'):.3f}, max {avg_(f'oerrmax_{n}'):.3f}, "
                   f"top page missed {avg_(f'miss1_{n}'):.3f}" if f"oerr90_{n}" in R[0] else "")) if f"oerr_{n}" in R[0] else ""
+            ex += f", peak-key mass lost {avg_(f'pklost_{n}'):.4f}" if f"pklost_{n}" in R[0] else ""
             print(f"   {n:7s} {rec:6.3f} | {nrec:6.3f} | {nt:6.3f}{ex}")
         avg = lambda k, S=R: sum(r[k] for r in S) / len(S)
         print(f"   2nd-cumulant term qSq {avg('qSq'):.3f} (sd across pages {avg('qSq_sd'):.3f}; mean-term sd {avg('m1_sd'):.3f})")
@@ -55,3 +56,24 @@ for path in sys.argv[1:]:
                   f"Glance underestimates them by {avg('top_gap_glance'):+.3f} more than the average page")
         print(f"   needle page (top heads): rem {avg('needle_rem', top):+.3f}, lse-max {avg('needle_dom', top):.3f}, "
               f"qSq {avg('needle_qSq', top):.3f}; all heads rem {avg('needle_rem'):+.3f}, lse-max {avg('needle_dom'):.3f}")
+
+# lone-peak table (rows with peakhist)
+for path in sys.argv[1:]:
+    rows = [json.loads(l) for l in open(path)]
+    rows = [r for r in rows if "peakhist" in r]
+    if not rows:
+        continue
+    print(f"== lone-peak test {path}: pages binned by # peak keys (a_t > 1%)")
+    labels = ["0", "1", "2", "3-4", "5-8", "9+"]
+    for lay in ("contig", "cluster"):
+        R = [r for r in rows if r["layout"] == lay]
+        print(f"-- {lay}: bin | share | L - glance | L - q.mu | glance quad | exact quad/2 | Glance sel | oracle sel | glanceM quad | glanceM sel | glanceO sel | L - glanceO")
+        tot = sum(sum(r["peakhist"][j][0] for j in range(6)) for r in R)
+        for j, lab in enumerate(labels):
+            n = sum(r["peakhist"][j][0] for r in R)
+            if n == 0:
+                continue
+            w = lambda c: sum(r["peakhist"][j][c] * r["peakhist"][j][0] for r in R if r["peakhist"][j][0]) / n
+            print(f"   {lab:4s} | {n / tot:.4f} | {w(1):+6.2f} | {w(2):+6.2f} | {w(3):6.2f} | {w(4):6.2f} | {w(5):.3f} | {w(6):.3f}"
+                  + (f" | {w(7):6.2f} | {w(8):.3f}" if len(R[0]["peakhist"][j]) > 7 else "")
+                  + (f" | {w(9):.3f} | {w(10):+6.2f}" if len(R[0]["peakhist"][j]) > 9 else ""))

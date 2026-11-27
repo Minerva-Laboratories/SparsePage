@@ -27,7 +27,7 @@ from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from sparsepage.summaries import PAGE, RK, summarize
-from sparsepage.clustered import balanced_kmeans_batched
+from sparsepage.clustered import balanced_kmeans, balanced_kmeans_batched
 from sparsepage.qwen import prose_text, resolve_model
 
 ap = argparse.ArgumentParser()
@@ -38,13 +38,14 @@ ap.add_argument("--trials", type=int, default=5)
 ap.add_argument("--nkeys", type=int, default=4)
 ap.add_argument("--nq", type=int, default=8, help="query positions analysed: the last nq (answer digits and the colon)")
 ap.add_argument("--rho", type=float, default=0.10)
+ap.add_argument("--km", default="fast", help="fast: batched iters=0 rounds=1; full: per-head balanced_kmeans (eval_dense default)")
 args = ap.parse_args()
 dev = "cuda"
 FULL, STATE, ROWS, BLK = set(), {}, [], {}
 WIN = PAGE
 
 
-def scores(qh, kp, n_pages):
+def scores(qh, kp, n_pages, QM=None):
     """qh (G, e, D) scaled queries; kp (P*PAGE, D) keys in page order. Returns dict name -> (G, e, P) and L (G, e, P),
     plus per-page stats."""
     D = kp.shape[-1]
@@ -65,17 +66,39 @@ def scores(qh, kp, n_pages):
     ub = qh.clamp_min(0) @ mx.T + qh.clamp_max(0) @ mn.T
     sc = dict(mean=m1, diag=m1 + qdiag / 2, lr=m1 + qlr / 2, glance=m1 + qlr / 4, full=m1 + qSq / 2, quest=ub,
               oracle=L)
-    return sc, L, dict(qSq=qSq, qdiag=qdiag, qlr=qlr, dom=L - mxl, rem=L - (m1 + qSq / 2))
+    if QM is not None:   # rank-2 + iso summaries of the keys in the query metric: x = k M^1/2, q' = q M^-1/2 (q'.x = q.k)
+        w_, U_ = torch.linalg.eigh(QM.cpu().double())
+        w_ = w_.clamp_min(w_.max() * 1e-6)
+        Mh = (U_ @ torch.diag(w_) @ U_.T).float().to(kp.device)        # QM is already M^1/2
+        Mih = (U_ @ torch.diag(1 / w_) @ U_.T).float().to(kp.device)
+        sM = summarize((kp @ Mh)[:, None])
+        UM, lrM = sM["U"][0], sM["lamres"][0]
+        qq = qh @ Mih
+        zM = torch.einsum("ged,prd->gepr", qq, UM)
+        qn2M = (qq * qq).sum(-1)[..., None]
+        qlrM = (lrM[None, None, :, :RK] * zM * zM).sum(-1) + lrM[None, None, :, RK] * (qn2M - (zM * zM).sum(-1))
+        sc["glanceM"] = m1 + qlrM / 4
+        sc["lrM"] = m1 + qlrM / 2
+        # bulk + one outlier key (the key farthest from the page mean in the query metric): two-component log-mass
+        dev_ = ((x - mu[:, None]) @ Mh).norm(dim=-1)                     # (P, PAGE)
+        ko = x.gather(1, dev_.argmax(1)[:, None, None].expand(-1, 1, D))[:, 0]   # (P, D)
+        xo = qh @ ko.T
+        n_ = float(PAGE)
+        sc["glanceO"] = torch.logaddexp(sc["glance"] + math.log((n_ - 1) / n_), xo - math.log(n_))
+    st = dict(qSq=qSq, qdiag=qdiag, qlr=qlr, dom=L - mxl, rem=L - (m1 + qSq / 2))
+    if QM is not None:
+        st["qlrM"] = qlrM
+    return sc, L, st
 
 
-def analyse(layer, h, q, k, v, perm, needle_tok, G, layout):
+def analyse(layer, h, q, k, v, perm, needle_tok, G, layout, QM=None):
     """q (G, e, D) scaled, k (T, D). perm: token order of the page region (pages of PAGE). Records one row."""
     T, D = k.shape
     E = q.shape[1]
     P0 = T - E
     npg = (P0 - WIN) // PAGE                                         # selectable pages: 1..npg-1 (page 0 = sinks, open)
     kp = k[perm[: npg * PAGE]]
-    sc, L, st = scores(q, kp, npg)
+    sc, L, st = scores(q, kp, npg, QM)
     sel = slice(1, npg)
     w = torch.softmax(L[..., sel] + math.log(PAGE), -1)              # mass of each selectable page (within them)
     m = max(1, math.ceil(args.rho * (npg - 1)))
@@ -103,6 +126,29 @@ def analyse(layer, h, q, k, v, perm, needle_tok, G, layout):
     vv = v[:P0]
     of = torch.softmax(lt, -1) @ vv
     tp = tok_page[:P0]
+    # lone-peak test (THEORY.md): score error and selection rate by the number of peak keys (a_t > 1%) in the page
+    pk = (torch.softmax(lt, -1) > 0.01).float()                      # (G, e, P0)
+    okt = (tp >= 0).nonzero().squeeze(1)
+    npk = torch.zeros(q.shape[0], E, npg, device=dev).index_add_(2, tp[okt], pk[..., okt])[..., sel]   # (G, e, P-1)
+    gl = sc["glance"][..., sel]
+    topg = torch.zeros_like(gl, dtype=torch.bool).scatter_(-1, gl.topk(m, -1).indices, True)
+    topo = torch.zeros_like(gl, dtype=torch.bool).scatter_(-1, L[..., sel].topk(m, -1).indices, True)
+    glM = sc["glanceM"][..., sel]
+    topgM = torch.zeros_like(glM, dtype=torch.bool).scatter_(-1, glM.topk(m, -1).indices, True)
+    glO = sc["glanceO"][..., sel]
+    topgO = torch.zeros_like(glO, dtype=torch.bool).scatter_(-1, glO.topk(m, -1).indices, True)
+    bins = [(0, 0), (1, 1), (2, 2), (3, 4), (5, 8), (9, 10 ** 6)]
+    hist = []
+    for lo, hi in bins:
+        b_ = (npk >= lo) & (npk <= hi)
+        c_ = int(b_.sum())
+        if c_ == 0:
+            hist.append([0] + [float("nan")] * 10)
+            continue
+        f = lambda t: float(t[b_].mean())
+        hist.append([c_, f(L[..., sel] - gl), f(L[..., sel] - sc["mean"][..., sel]), f(st["qlr"][..., sel] / 4),
+                     f(st["qSq"][..., sel] / 2), f(topg.float()), f(topo.float()), f(st["qlrM"][..., sel] / 4), f(topgM.float()), f(topgO.float()), f(L[..., sel] - sc["glanceO"][..., sel])])
+    row["peakhist"] = hist                                           # per bin: n, L-glance, L-q.mu, glance quad, exact quad/2, sel rate, oracle sel rate
     for name, s_ in sc.items():
         gs = s_.amax(0)[..., sel]                                    # (e, P-1)
         top = gs.topk(m, -1).indices + 1
@@ -118,6 +164,7 @@ def analyse(layer, h, q, k, v, perm, needle_tok, G, layout):
         row[f"miss1_{name}"] = float((~pm_.gather(1, t1)).float().mean())
         if name in ("mean", "glance", "oracle", "quest", "full"):
             BLK.setdefault((layout, name), []).append((os_, of, keep))
+        row[f"pklost_{name}"] = float((torch.softmax(lt, -1) * (torch.softmax(lt, -1) > 0.01)).masked_fill(keep[None], 0).sum(-1).mean())
         row[f"lost_{name}"] = float(torch.softmax(lt, -1).masked_fill(keep[None], 0).sum(-1).mean())   # mass dropped
     # second-cumulant approximation errors, relative to the exact quadratic form, weighted by page mass
     for name in ("qdiag", "qlr"):
@@ -157,13 +204,17 @@ def layout_perm(k, qall, P0, D):
     npg = (P0 - WIN) // PAGE
     cont = torch.arange(T, device=dev)
     G = qall.shape[1] // Hkv
-    Xs = []
+    Xs, QMs = [], []
     for h in range(Hkv):
         x = qall[:P0:4, h * G:(h + 1) * G].reshape(-1, D)
         w, U = torch.linalg.eigh((x.T @ x / len(x)).cpu())
         QM = (U @ torch.diag(w.clamp_min(0).sqrt()) @ U.T).to(dev)
         Xs.append(k[PAGE:npg * PAGE, h] @ QM)
-    lab = balanced_kmeans_batched(torch.stack(Xs), npg - 1, PAGE, iters=0, rounds=1)
+        QMs.append(QM)
+    if args.km == "full":
+        lab = torch.stack([balanced_kmeans(x_, npg - 1, PAGE, seed=h) for h, x_ in enumerate(Xs)])
+    else:
+        lab = balanced_kmeans_batched(torch.stack(Xs), npg - 1, PAGE, iters=0, rounds=1)
     X = torch.stack(Xs)                                              # k-means objective tr(M S_p) per layout, per head
     def obj(l):                                                      # l (Hkv, N) page labels
         o = []
@@ -176,12 +227,68 @@ def layout_perm(k, qall, P0, D):
     contig_lab = (torch.arange(X.shape[1], device=dev) // PAGE).repeat(Hkv, 1)
     if not STATE.get("obj_done"):
         STATE.setdefault("obj", []).append((obj(contig_lab), obj(lab), float((X - X.mean(1, keepdim=True)).pow(2).sum(-1).mean())))
+    # per head: within-page spread in the query metric / total spread (1 = pages as mixed as random, 0 = pages are points)
+    tot = (X - X.mean(1, keepdim=True)).pow(2).sum(-1).mean(1)
+    def within(l):
+        r_ = []
+        for h in range(Hkv):
+            c = torch.zeros(npg - 1, D, device=dev).index_add_(0, l[h], X[h]) / PAGE
+            r_.append(((X[h] - c[l[h]]) ** 2).sum(-1).mean())
+        return torch.stack(r_)
+    STATE["loc"] = ((within(contig_lab) / tot).tolist(), (within(lab) / tot).tolist())
     perms = []
     for h in range(Hkv):
         p = cont.clone()
         p[PAGE:npg * PAGE] = torch.argsort(lab[h], stable=True) + PAGE
         perms.append(p)
-    return cont, perms
+    return cont, perms, QMs
+
+
+def kstats(layer, k, qall, P0, scale, perms):
+    """Key / query / attention statistics per KV head (one 'kstat' row each), to line up against the clustering gain."""
+    T, Hkv, D = k.shape
+    G, E = qall.shape[1] // Hkv, args.nq
+    npg = (P0 - WIN) // PAGE
+    pr = lambda A: float(torch.diagonal(A).sum() ** 2 / (A * A).sum())   # participation ratio (effective dimension)
+    loc_c, loc_k = STATE["loc"]
+    for h in range(Hkv):
+        K = k[:P0, h]
+        n = K.norm(dim=-1)
+        med = n.median()
+        Q = qall[:P0:4, h * G:(h + 1) * G].reshape(-1, D) * scale
+        M = Q.T @ Q / len(Q)                                         # query second moment (scaled)
+        e2 = (K * K).mean(0)
+        ch = e2.sort(descending=True).values / e2.sum()
+        Kc = K - K.mean(0)
+        C = Kc.T @ Kc / len(K)
+        w_, U_ = torch.linalg.eigh(M.cpu().double())
+        Mh = (U_ @ torch.diag(w_.clamp_min(0).sqrt()) @ U_.T).float().to(dev)
+        Cq = Mh @ C @ Mh                                             # key covariance in the query metric
+        q = qall[-E:, h * G:(h + 1) * G].transpose(0, 1) * scale     # (G, E, D)
+        lt = torch.einsum("ged,td->get", q, K)
+        a = torch.softmax(lt, -1)
+        # pages holding the top-16 keys, contiguous vs clustered (window tokens each count as their own page)
+        tpc = torch.arange(P0, device=dev) // PAGE
+        tpk = torch.empty(P0, dtype=torch.long, device=dev)
+        tpk[perms[h][:P0]] = torch.arange(P0, device=dev) // PAGE
+        win = torch.arange(P0, device=dev) >= npg * PAGE
+        tpc[win] = tpk[win] = 10 ** 6 + torch.arange(int(win.sum()), device=dev)
+        top = a.topk(16, -1).indices.flatten(0, 1)                   # (G*E, 16)
+        nun = lambda tp: float(torch.stack([tp[r].unique().numel() * torch.ones(()) for r in top]).mean())
+        far = 1 - a[..., :PAGE].sum(-1) - a[..., npg * PAGE:].sum(-1)
+        ROWS.append(dict(
+            kind="kstat", layer=layer, head=h,
+            kn_cv=float(n.std() / n.mean()), kn_rng=float((n.max() / med).log()), kn_p99=float(n.quantile(.99) / med),
+            kn_sink=float(n[0] / med), kn_min=float(n.min() / med),
+            ch_top2=float(ch[:2].sum()), ch_top8=float(ch[:8].sum()),
+            kmean=float(K.mean(0).pow(2).sum() / (K * K).sum(-1).mean()),
+            k_pr=pr(C), q_pr=pr(M), kq_pr=pr(Cq), lvar=float(torch.trace(M @ C)),
+            qn_cv=float(Q.norm(dim=-1).std() / Q.norm(dim=-1).mean()),
+            logit_sd=float(lt.std(-1).mean()), logit_top=float((lt.amax(-1) - lt.median(-1).values).mean()),
+            sink=float(a[..., :4].sum(-1).mean()), far=float(far.mean()),
+            npeak=float((a > 0.01).float().sum(-1).mean()), ent=float(-(a * a.clamp_min(1e-30).log()).sum(-1).mean()),
+            pg_contig=nun(tpc), pg_cluster=nun(tpk), loc_contig=loc_c[h], loc_cluster=loc_k[h],
+            pair=[float(v) for v in (torch.diagonal(M)[: D // 2] + torch.diagonal(M)[D // 2:]) / torch.trace(M)]))
 
 
 def hook(module, query, key, value, attention_mask, dropout=0.0, scaling=None, is_causal=None, **kw):
@@ -196,11 +303,12 @@ def hook(module, query, key, value, attention_mask, dropout=0.0, scaling=None, i
     k = key[0].float().transpose(0, 1).contiguous()                 # (T, Hkv, D)
     T, Hkv, D = k.shape
     G = qall.shape[1] // Hkv
-    cont, perms = layout_perm(k, qall, T - E, D)
+    cont, perms, QMs = layout_perm(k, qall, T - E, D)
+    kstats(i, k, qall, T - E, scale, perms)
     for h in range(Hkv):
         q = qall[-E:, h * G:(h + 1) * G].transpose(0, 1) * scale     # (G, E, D)
         for lay, pm in (("contig", cont), ("cluster", perms[h])):
-            analyse(i, h, q, k[:, h], value[0, h].float(), pm, STATE.get("needle"), G, lay)
+            analyse(i, h, q, k[:, h], value[0, h].float(), pm, STATE.get("needle"), G, lay, QMs[h])
     # block level: the heads combined through o_proj, and how much the heads' kept token sets overlap
     Wo = module.o_proj.weight.float()
     for (lay, name), lst in BLK.items():
