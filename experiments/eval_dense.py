@@ -70,6 +70,10 @@ CFG = {"check": (1.0, "full", False), "sparsepage5": (.05, "full", False), "spar
        **{f"{c}{m}{r}-10": (.10, m, c == "clustered-", r) for c in ("", "clustered-") for m in ("olr", "vlr") for r in (0, 4, 16)},
        # vex: the exact error form (full value dimension, o_S not o) on Glance's estimates; greedy like oracle-err
        "vex10": (.10, "vex", False), "clustered-vex10": (.10, "vex", True),
+       # predictive (not plug-in) error model, THEORY.md 14: E|e|^2 = |sum_D E[a_p](mu_p(q) - o)|^2 + sum_D Var[a_p] |mu_p(q) - o|^2
+       # under Glance's page model (Gaussian keys, values linear in keys): E[a] = n e^(m + v/2), Var[a] = n e^(2m + v)(e^v - 1),
+       # tilted value mean mu_bar + sum_r w_r (q.U_r). Variants: no variance term (nov), no tilt (not).
+       **{f"{c}pexp{x}10": (.10, "pexp", c == "clustered-", x) for c in ("", "clustered-") for x in ("", "-nov", "-not", "-vv", "-vvnot")},
        # Granite diagnostics: larger variance weight; half the pages by the Glance score, half by the Quest bound
        "sig1-10": (.10, "full", False, 1.0), "sig2-10": (.10, "full", False, 2.0), "clustered-sig1-10": (.10, "full", True, 1.0), "clustered-sig2-10": (.10, "full", True, 2.0), "union10": (.10, "union", False),
        "clustered-union10": (.10, "union", True),
@@ -179,6 +183,62 @@ def sparse_attention(name, q, k, v, scale, P0):
             elif mode in ("diag", "gmax"):
                 qv = (qh * qh) @ s["var"][h].T                            # (G, e, P) = sum_d q_d^2 var_d
                 sc = qh @ mu.T + (SIG / 2 * qv if mode == "diag" else ZMAX * qv.clamp_min(0).sqrt())
+            elif mode == "pexp":
+                var_on, tilt_on = "nov" not in xs[0], "not" not in xs[0][-3:]
+                vh_ = v[:, h]
+                vpg = v[perm[h], h].view(npg_all, PAGE, -1)
+                kpg = kp[:, h].view(npg_all, PAGE, -1)
+                vbar = vpg.mean(1)                                                  # (P, dv)
+                Uh = s["U"][h]                                                      # (P, RK, D)
+                base = (win | (page_of[h] == 0)[None]) & live
+                z = torch.einsum("ged,prd->gepr", qh, Uh)
+                qn2 = (qh * qh).sum(-1)[..., None]
+                vq = (lr[None, None, :, :RK] * z * z).sum(-1) + lr[None, None, :, RK] * (qn2 - (z * z).sum(-1))
+                m_ = qh @ mu.T
+                lEa = m_ + vq / 2 + math.log(PAGE)                                  # log E[a_p] (sigma = 1)
+                vc_ = vq.clamp(max=2 * math.log(PAGE))                              # finite-sample cap (THEORY.md 12)
+                lVa = 2 * m_ + vc_ + torch.log(torch.expm1(vc_).clamp_min(1e-12)) + math.log(PAGE)
+                if tilt_on:                                                         # value-key cross-covariance on U
+                    proj = torch.einsum("pnd,prd->pnr", kpg - mu[:, None], Uh)
+                    w_ = torch.einsum("pnv,pnr->prv", vpg - vbar[:, None], proj) / PAGE          # (P, RK, dv)
+                    muh = vbar[None, None] + torch.einsum("gepr,prv->gepv", z, w_)
+                else:
+                    muh = vbar[None, None].expand(G, e1 - e0, -1, -1)
+                lw = (qh @ k[:, h].T).masked_fill(~base[None], -math.inf)
+                lEo = lEa.masked_fill(~valid[None], -math.inf).clone()
+                lEo[..., 0] = -math.inf
+                M_ = torch.maximum(lw.amax(-1), lEo.amax(-1))[..., None]
+                ew, Ea = (lw - M_).exp(), (lEo - M_).exp()
+                Zt = (ew.sum(-1) + Ea.sum(-1))[..., None]
+                o_ = (ew @ vh_ + (Ea[..., None] * muh).sum(2)) / Zt
+                Ea = Ea / Zt
+                Va = ((lVa - 2 * M_).exp() / Zt ** 2).masked_fill(~valid[None], 0) if var_on else torch.zeros_like(Ea)
+                Va[..., 0] = 0
+                d_ = muh - o_[:, :, None]                                           # (G, e, P, dv)
+                dn = (d_ * d_).sum(-1)
+                if "vv" in xs[0]:   # value uncertainty: E[sum_i a_i^2] tr(Cov v | page) = n e^(2m + 2v) tau_p, tau_p per page
+                    tau = ((vpg - vbar[:, None]) ** 2).sum(-1).mean(1)              # (P,)
+                    lVv = 2 * m_ + 2 * vc_ + math.log(PAGE) + torch.log(tau.clamp_min(1e-12))[None, None]
+                    Vv = ((lVv - 2 * M_).exp() / Zt ** 2).masked_fill(~valid[None], 0)
+                    Vv[..., 0] = 0
+                    dn = dn + Vv / Va.clamp_min(1e-30) * (Va > 0)                  # fold: Va * dn + Vv
+                    dn = torch.where(Va > 0, dn, Vv)
+                    Va = torch.where(Va > 0, Va, torch.ones_like(Va))
+                Ec = (Ea[..., None] * d_).sum(2)                                    # expected coherent error, all dropped
+                chosen = (~valid).clone()
+                chosen[:, 0] = True
+                rk = torch.full((e1 - e0, npg_all), -math.inf, device=dev)
+                ii = torch.arange(e1 - e0, device=dev)
+                for st in range(int(m.max())):
+                    newE = Ec[:, :, None] - Ea[..., None] * d_
+                    obj = ((newE * newE).sum(-1) - Va * dn).sum(0).masked_fill(chosen, math.inf)   # const sum_D Va dn dropped
+                    j = obj.argmin(-1)
+                    act = (st < m) & torch.isfinite(obj.gather(1, j[:, None])[:, 0])
+                    af = act.float()
+                    Ec = Ec - (Ea[:, ii, j][..., None] * d_[:, ii, j]) * af[None, :, None]
+                    chosen[ii[act], j[act]] = True
+                    rk[ii[act], j[act]] = -float(st)
+                sc = rk[None].expand(G, -1, -1).clone()
             elif mode == "vex":
                 vh_ = v[:, h]
                 vbar = v[perm[h], h].view(npg_all, PAGE, -1).mean(1)
