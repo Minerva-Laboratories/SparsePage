@@ -55,6 +55,9 @@ CFG = {"check": (1.0, "full", False), "sparsepage5": (.05, "full", False), "spar
        # page-max estimate mu + z sigma (z = Phi^-1(1 - 1/(PAGE+1)) = 2.42, softmax-adapted)
        "oracle-max10": (.10, "omax", False), "oracle-mass10": (.10, "omass", False), "diag10": (.10, "diag", False),
        "gaussmax10": (.10, "gmax", False), "clustered-oracle-mass10": (.10, "omass", True),
+       # error oracle (THEORY.md 10): greedy page set minimising the true output error sum_g |o_S - o|^2 (true masses and
+       # attention-weighted page values), against oracle-mass, which minimises the dropped mass only
+       "oracle-err10": (.10, "oerr", False), "clustered-oracle-err10": (.10, "oerr", True),
        # Granite diagnostics: larger variance weight; half the pages by the Glance score, half by the Quest bound
        "sig1-10": (.10, "full", False, 1.0), "sig2-10": (.10, "full", False, 2.0), "clustered-sig1-10": (.10, "full", True, 1.0), "clustered-sig2-10": (.10, "full", True, 2.0), "union10": (.10, "union", False),
        "clustered-union10": (.10, "union", True),
@@ -164,6 +167,33 @@ def sparse_attention(name, q, k, v, scale, P0):
             elif mode in ("diag", "gmax"):
                 qv = (qh * qh) @ s["var"][h].T                            # (G, e, P) = sum_d q_d^2 var_d
                 sc = qh @ mu.T + (SIG / 2 * qv if mode == "diag" else ZMAX * qv.clamp_min(0).sqrt())
+            elif mode == "oerr":
+                vh_ = v[:, h]
+                lf = (qh @ k[:, h].T).masked_fill(~live[None], -math.inf)          # (G, e, T)
+                mx_ = lf.amax(-1, keepdim=True)
+                pu = (lf - mx_).exp()
+                o_ = pu @ vh_ / pu.sum(-1, keepdim=True)                            # full output (G, e, dv)
+                ap = ((qh @ kp[:, h].T) - mx_).exp().view(G, e1 - e0, npg_all, PAGE)
+                A_ = ap.sum(-1)                                                     # (G, e, P) unnormalised page mass
+                Np = torch.einsum("gepk,pkd->gepd", ap, v[perm[h], h].view(npg_all, PAGE, -1))
+                base = (win | (page_of[h] == 0)[None]) & live                      # always read: window + page 0
+                wb = pu * base[None]
+                Z0, N0 = wb.sum(-1), wb @ vh_
+                chosen = (~valid).clone()
+                chosen[:, 0] = True
+                rk = torch.full((e1 - e0, npg_all), -math.inf, device=dev)
+                ii = torch.arange(e1 - e0, device=dev)
+                for st in range(int(m.max())):
+                    on = (N0[:, :, None] + Np) / (Z0[:, :, None] + A_)[..., None]
+                    er = ((on - o_[:, :, None]) ** 2).sum(-1).sum(0).masked_fill(chosen, math.inf)   # (e, P)
+                    j = er.argmin(-1)
+                    act = (st < m) & torch.isfinite(er.gather(1, j[:, None])[:, 0])
+                    af = act.float()
+                    N0 = N0 + Np[:, ii, j] * af[None, :, None]
+                    Z0 = Z0 + A_[:, ii, j] * af[None]
+                    chosen[ii[act], j[act]] = True
+                    rk[ii[act], j[act]] = -float(st)
+                sc = rk[None].expand(G, -1, -1).clone()
             else:
                 sc = qh @ mu.T                                          # (G, e, P)
                 if mode in ("full", "est", "union", "outl"):
@@ -226,8 +256,22 @@ def sparse_attention(name, q, k, v, scale, P0):
                 tp_ = po_[ti]                                                # (G, e, 16), -1 = window / tail
                 hit = torch.zeros(*tp_.shape[:2], npg_all + 1, device=dev).scatter_(-1, (tp_ + 1).clamp_min(0), 1.0)
                 npk = hit[..., 2:].sum(-1)                                   # distinct pages, excluding page 0 and window
+                # FoveaKV-style decomposition of the exact error e = o_S - o = sum_{i dropped} p_i (o_S - v_i), relative to |o|^2:
+                # E2 = |e|^2; P2 = sum p_i^2 |o_S - v_i|^2 (diagonal / independent part: peaks dominate);
+                # E2/P2 > 1 when the dropped tokens' contributions add coherently (aggregate mass overrides the peaks);
+                # |e_peak|^2, |e_bulk|^2: split by a_i > 1%; Cq = |mean over queries of e|^2 / mean |e|^2 (coherence over positions)
+                e_ = os_ - of
+                o2 = (of * of).sum(-1).clamp_min(1e-12)
+                p2 = d_ * d_
+                P2 = (p2 @ (vh * vh).sum(-1) - 2 * ((p2 @ vh) * os_).sum(-1) + p2.sum(-1) * (os_ * os_).sum(-1)) / o2
+                dp = d_ * (pf > 0.01)
+                epk = dp.sum(-1, keepdim=True) * os_ - dp @ vh
+                ebk = e_ - epk
+                E2 = (e_ * e_).sum(-1)
+                Cq = ((e_.mean(1) ** 2).sum(-1) / E2.mean(1).clamp_min(1e-12))[:, None].expand_as(E2)
                 PROBE.setdefault(STATE.get("layer"), []).append(torch.stack(
-                    [W, Wo, Dl, rel, far, (W * Dl) / of.norm(dim=-1).clamp_min(1e-12), W16, W128, Wpk, O16, Opk, npk]).flatten(1))
+                    [W, Wo, Dl, rel, far, (W * Dl) / of.norm(dim=-1).clamp_min(1e-12), W16, W128, Wpk, O16, Opk, npk,
+                     E2 / o2, P2, (epk * epk).sum(-1) / o2, (ebk * ebk).sum(-1) / o2, Cq]).flatten(1))
             nread = mask.sum(-1).float()
             bits.append((nread * 2 * 16 * D + npg * summ) / (2 * D * n))
     return out, float(torch.cat(bits).float().mean())
