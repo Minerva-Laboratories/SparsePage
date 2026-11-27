@@ -17,18 +17,24 @@ path = ed.resolve_model(M)
 cfg = AutoConfig.from_pretrained(path)
 tcfg = getattr(cfg, "text_config", cfg)
 model = getattr(transformers, cfg.architectures[0]).from_pretrained(path, dtype=torch.bfloat16, attn_implementation="sp",
-                                                                      device_map="cuda").eval()
+                                                                      device_map=ed.dev).eval()
 tok = AutoTokenizer.from_pretrained(path)
 types = list(getattr(tcfg, "layer_types", None) or ["full_attention"] * tcfg.num_hidden_layers)
 ed.FULL.update(i for i, x in enumerate(types) if x == "full_attention")
+LR = os.environ.get("GLANCE_LAYERS")                              # "a-b": sparse only in layers a..b (inclusive), to weigh layers
+if LR:
+    lo, hi = map(int, LR.split("-"))
+    ed.FULL.intersection_update(range(lo, hi + 1))
 trials = ed.niah_trials(tok, ed.prose_text(), int(L), TR // 5 or 1, [0.1, 0.3, 0.5, 0.7, 0.9], 4, seed=1)[:TR]
 E = 64
 CAP = []
-layers = next(m for n, m in model.named_modules() if n.endswith("layers") and isinstance(m, torch.nn.ModuleList))
+cands = [(n, m) for n, m in model.named_modules() if n.endswith("layers") and isinstance(m, torch.nn.ModuleList)
+         and len(m) == tcfg.num_hidden_layers and "vision" not in n]
+layers = cands[0][1]
 for lyr in layers:
     lyr.register_forward_hook(lambda m, a, out: CAP.append((out[0] if isinstance(out, tuple) else out)[0, -E:].float()))
 for d, i, ids, na in trials:
-    x = torch.tensor(ids, device="cuda")[None, :-1]
+    x = torch.tensor(ids, device=ed.dev)[None, :-1]
     ref = None
     for s in ["exact"] + SCH.split(","):
         ed.STATE.update(scheme=s, bits=[])
@@ -50,6 +56,6 @@ for d, i, ids, na in trials:
             pr[lyr] = [float(v) for v in X.mean(1)] + [float(v) for v in (X[:, far].mean(1) if far.any() else X.mean(1) * float("nan"))] + [float(far.float().mean())]
         with open(OUT, "a") as f:
             f.write(json.dumps(dict(model=M, scheme=s, depth=d, trial=i, dev=dev_, kl=kl, probe=pr,
-                                    exact_inputs=bool(os.environ.get("GLANCE_PROBE_EXACT")))) + "\n")
+                                    exact_inputs=bool(os.environ.get("GLANCE_PROBE_EXACT")), layers=LR)) + "\n")
         print(f"depth {d} {s:14s} KL {kl:.4f} dev last {dev_[-1]:.4f}", flush=True)
 print("DRIFT_DONE")
