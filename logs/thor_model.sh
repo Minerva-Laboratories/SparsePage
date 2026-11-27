@@ -6,7 +6,7 @@ set -u
 M=$1; OUT=$2; LENS=$3; EXCL=$4; CLEAN=$5
 PS=${6:-exact,check,sparsepage5,sparsepage10,sparsepage20,sparsepage10-mean,quest10,quest20,clustered5,clustered10,clustered20,oracle-mass10,diag10}
 NS=${7:-exact,sparsepage10,sparsepage20,sparsepage10-mean,quest10,quest20,clustered10,clustered20,oracle-mass10,diag10}
-cd ~/foveakv_study/sparsepage
+cd ~/foveakv_study/sparsepage; mkdir -p $OUT
 export PATH=$HOME/venvs/foveakv_study/bin:/usr/local/cuda/bin:$PATH CUDA_HOME=/usr/local/cuda PYTHONPATH=src
 LOG=~/foveakv_study/sparsepage/thor_queue.log
 PY=~/venvs/foveakv_study/bin/python
@@ -36,12 +36,15 @@ run() {
     fi
     sleep 2
   done
-  wait $job; echo "$(date) job ended rc=$? mem $(avail)G" >> $LOG
+  wait $job; rc=$?; echo "$(date) job ended rc=$rc mem $(avail)G" >> $LOG
 }
+need() { [ -s "$1" ] || { echo "$(date) ABORT no rows in $1" >> $LOG; exit 1; }; }
 run experiments/eval_dense.py --model $M --lens $LENS --ndoc 6 --out $OUT/dense.jsonl --schemes $PS
+need $OUT/dense.jsonl
 for L in ${LENS//,/ }; do
   run experiments/eval_dense.py --model $M --task niah --lens $L --ndoc 4 --nkeys 4 --n 64 --out $OUT/niah.jsonl --schemes $NS
 done
+need $OUT/niah.jsonl
 if [ "$CLEAN" = 1 ]; then      # delete the blobs whose .refs name only this model (exact name match), then its dir
   cd ~/.cache/huggingface/hub/blobs
   for r in $(grep -rlE "^$NAME/" --include=*.refs .); do

@@ -54,9 +54,15 @@ CFG = {"check": (1.0, "full", False), "sparsepage5": (.05, "full", False), "spar
        # mass score), diagonal second cumulant (our estimate with a diagonal covariance), EntmaxKV-style diagonal Gaussian
        # page-max estimate mu + z sigma (z = Phi^-1(1 - 1/(PAGE+1)) = 2.42, softmax-adapted)
        "oracle-max10": (.10, "omax", False), "oracle-mass10": (.10, "omass", False), "diag10": (.10, "diag", False),
-       "gaussmax10": (.10, "gmax", False), "clustered-oracle-mass10": (.10, "omass", True)}
+       "gaussmax10": (.10, "gmax", False), "clustered-oracle-mass10": (.10, "omass", True),
+       # Granite diagnostics: larger variance weight; half the pages by the Glance score, half by the Quest bound
+       "sig1-10": (.10, "full", False, 1.0), "sig2-10": (.10, "full", False, 2.0), "union10": (.10, "union", False),
+       "clustered-union10": (.10, "union", True),
+       # layout ablation: diversity across heads without clustering, clustering without diversity
+       "shift10": (.10, "full", "shift"), "shared10": (.10, "full", "shared")}
 ZMAX = 2.42
 STATE = {"scheme": "exact", "bits": []}
+PROBE = None          # dict layer -> list of (6, n) tensors when probing (set by drift.py)
 FULL = set()
 
 
@@ -68,14 +74,30 @@ def page_layout(k, q, P0, clustered):
     Tp = npg_all * PAGE
     perm = torch.arange(Tp, device=dev).repeat(Hkv, 1)
     Pp = max(0, (P0 - WIN) // PAGE)                                  # pages summarized at the end of the prefill
-    if clustered and Pp >= 3:
+    if clustered == "shift" and Pp >= 3:                              # contiguous, page boundaries offset per head
+        a, b = PAGE, Pp * PAGE
+        for h in range(Hkv):
+            perm[h, a:b] = torch.roll(torch.arange(a, b, device=dev), -(h * PAGE) // Hkv)
+    elif clustered == "shared" and Pp >= 3:                           # one clustering for all KV heads of the layer
+        G = q.shape[1] // Hkv
+        a, b = PAGE, Pp * PAGE
+        Xs = []
+        for h in range(Hkv):
+            x = q[:P0:4, h * G:(h + 1) * G].reshape(-1, D)
+            w, U = torch.linalg.eigh((x.T @ x / len(x)).cpu())
+            QM = (U @ torch.diag(w.clamp_min(0).sqrt()) @ U.T).to(dev)
+            Xs.append(k[a:b, h] @ QM)
+        lab = balanced_kmeans_batched(torch.cat(Xs, -1)[None], Pp - 1, PAGE, iters=0, rounds=1)[0]
+        perm[:, a:b] = (torch.argsort(lab, stable=True) + a)[None]
+    elif clustered is True and Pp >= 3:
         G = q.shape[1] // Hkv
         a, b = PAGE, Pp * PAGE
         it = os.environ.get("GLANCE_CLUSTER")                     # "iters,rounds": batched over heads; unset = per-head 8,4
         Xs = []
         for h in range(Hkv):
             x = q[:P0:4, h * G:(h + 1) * G].reshape(-1, D)
-            w, U = torch.linalg.eigh(x.T @ x / len(x))
+            w, U = torch.linalg.eigh((x.T @ x / len(x)).cpu())            # D x D: CPU avoids cusolver on a full GPU
+            w, U = w.to(dev), U.to(dev)
             QM = U @ torch.diag(w.clamp_min(0).sqrt()) @ U.T
             Xs.append(k[a:b, h] @ QM)
             if not it:
@@ -95,7 +117,8 @@ def sparse_attention(name, q, k, v, scale, P0):
     E, Hq, D = q.shape
     T, Hkv, _ = k.shape
     G = Hq // Hkv
-    rho, mode, clustered = CFG[name]
+    rho, mode, clustered, *xs = CFG[name]
+    sig = xs[0] if xs else SIG
     qall = STATE["qall"]
     perm, page_of, npg_all = page_layout(k, qall, P0, clustered)
     kp = torch.stack([k[perm[h], h] for h in range(Hkv)], 1)        # (Tp, Hkv, D) pages in storage order
@@ -129,25 +152,66 @@ def sparse_attention(name, q, k, v, scale, P0):
                 sc = qh @ mu.T + (SIG / 2 * qv if mode == "diag" else ZMAX * qv.clamp_min(0).sqrt())
             else:
                 sc = qh @ mu.T                                          # (G, e, P)
-                if mode in ("full", "est"):
+                if mode in ("full", "est", "union"):
                     z = torch.einsum("ged,prd->gepr", qh, s["U"][h])
                     qn2 = (qh * qh).sum(-1)[..., None]
                     quad = (lr[None, None, :, :RK] * z * z).sum(-1) + lr[None, None, :, RK] * (qn2 - (z * z).sum(-1))
-                    sc = sc + SIG / 2 * quad
+                    sc = sc + sig / 2 * quad
+                if mode == "union":                                      # rank r = min(rank by est, rank by ub)
+                    ub = qh.clamp_min(0) @ s["mx"][h].T + qh.clamp_max(0) @ s["mn"][h].T
+                    sc = torch.stack([sc, ub])                              # (2, G, e, P)
                 if mode == "full":
                     ub = qh.clamp_min(0) @ s["mx"][h].T + qh.clamp_max(0) @ s["mn"][h].T
                     sc = torch.minimum(sc, ub)
-            sc = sc.amax(0)                                             # (e, P) max over the GQA group
-            sc[:, 0] = math.inf
+            sc = sc.amax(-3)                                            # max over the GQA group: (e, P), union (2, e, P)
+            sc[..., 0] = math.inf
             sc = sc.masked_fill(~valid, -math.inf)
             order = sc.argsort(-1, descending=True)
-            rank = torch.empty_like(order).scatter_(1, order, torch.arange(npg_all, device=dev).expand_as(order))
+            rank = torch.empty_like(order).scatter_(-1, order, torch.arange(npg_all, device=dev).expand_as(order))
+            if mode == "union":                                         # interleave: est 1st, ub 1st, est 2nd, ub 2nd, ...
+                rank = torch.minimum(2 * rank[0], 2 * rank[1] + 1)
+                rank = torch.empty_like(rank).scatter_(1, rank.argsort(1), torch.arange(npg_all, device=dev).expand_as(rank))
             psel = (rank < m[:, None]) & valid                          # (e, P)
             po = page_of[h]
             tsel = torch.where(po[None] >= 0, psel.gather(1, po.clamp_min(0)[None].expand(e1 - e0, -1)), False)
             mask = (tsel | win) & live
             lg = (qh @ k[:, h].T).masked_fill(~mask[None], -math.inf)   # (G, e, T)
             out[e0:e1, h * G:(h + 1) * G] = (torch.softmax(lg, -1) @ v[:, h]).transpose(0, 1)
+            if PROBE is not None:                                       # THEORY.md sections 1, 2, 5
+                pf = torch.softmax((qh @ k[:, h].T).masked_fill(~live[None], -math.inf), -1)   # full attention
+                vh = v[:, h]
+                of, os_ = pf @ vh, torch.softmax(lg, -1) @ vh
+                drop = (~mask)[None] & live[None]
+                W = (pf * drop).sum(-1)                                     # dropped mass (G, e)
+                oD = (pf * drop) @ vh / W[..., None].clamp_min(1e-12)
+                Dl = (os_ - oD).norm(dim=-1)
+                rel = (os_ - of).norm(dim=-1) / of.norm(dim=-1).clamp_min(1e-12)
+                # oracle page set of the same size for this KV head's group: true page mass, summed over the group
+                A = torch.zeros(e1 - e0, npg_all, device=dev)
+                po_ = page_of[h]
+                ok_ = po_ >= 0
+                A.index_add_(1, po_[ok_], pf.sum(0)[:, ok_])
+                A[:, 0] = math.inf
+                A = A.masked_fill(~valid, -math.inf)
+                ordA = A.argsort(-1, descending=True)
+                rkA = torch.empty_like(ordA).scatter_(1, ordA, torch.arange(npg_all, device=dev).expand_as(ordA))
+                pselA = (rkA < m[:, None]) & valid
+                tA = torch.where(po_[None] >= 0, pselA.gather(1, po_.clamp_min(0)[None].expand(e1 - e0, -1)), False)
+                Wo = (pf * (~((tA | win) & live))[None]).sum(-1)
+                far = 1 - (pf * win[None]).sum(-1) - (pf * (po_ == 0)[None, None]).sum(-1)   # mass beyond sinks + window
+                # mass dropped on the query's high-attention keys: top-16 / top-128 tokens, and tokens with a_t > 1%
+                d_ = pf * drop
+                t16 = torch.zeros_like(pf).scatter_(-1, pf.topk(16, -1).indices, 1.0)
+                t128 = torch.zeros_like(pf).scatter_(-1, pf.topk(128, -1).indices, 1.0)
+                W16, W128, Wpk = (d_ * t16).sum(-1), (d_ * t128).sum(-1), (d_ * (pf > 0.01)).sum(-1)
+                dA = (pf * (~((tA | win) & live))[None])                    # the oracle's dropped tokens
+                O16, Opk = (dA * t16).sum(-1), (dA * (pf > 0.01)).sum(-1)
+                ti = pf.topk(16, -1).indices                                 # pages that hold the top-16 keys
+                tp_ = po_[ti]                                                # (G, e, 16), -1 = window / tail
+                hit = torch.zeros(*tp_.shape[:2], npg_all + 1, device=dev).scatter_(-1, (tp_ + 1).clamp_min(0), 1.0)
+                npk = hit[..., 2:].sum(-1)                                   # distinct pages, excluding page 0 and window
+                PROBE.setdefault(STATE.get("layer"), []).append(torch.stack(
+                    [W, Wo, Dl, rel, far, (W * Dl) / of.norm(dim=-1).clamp_min(1e-12), W16, W128, Wpk, O16, Opk, npk]).flatten(1))
             nread = mask.sum(-1).float()
             bits.append((nread * 2 * 16 * D + npg * summ) / (2 * D * n))
     return out, float(torch.cat(bits).float().mean())
@@ -167,7 +231,11 @@ def e2e_attention(module, query, key, value, attention_mask, dropout=0.0, scalin
     q = query[0, :, -E:].float().transpose(0, 1).contiguous()
     k = key[0].float().transpose(0, 1).contiguous()
     v = value[0].float().transpose(0, 1).contiguous()
+    STATE["layer"] = i
     o, b = sparse_attention(name, q, k, v, scale, k.shape[0] - E)   # prefill = positions before the sparse ones
+    if os.environ.get("GLANCE_PROBE_EXACT"):                          # measure the sparse path, pass on the exact output
+        STATE["bits"].append(b)
+        return out, w
     STATE["bits"].append(b)
     out = out.clone()
     out[0, -E:] = o.to(out.dtype)
