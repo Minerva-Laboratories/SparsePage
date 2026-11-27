@@ -58,6 +58,18 @@ CFG = {"check": (1.0, "full", False), "sparsepage5": (.05, "full", False), "spar
        # error oracle (THEORY.md 10): greedy page set minimising the true output error sum_g |o_S - o|^2 (true masses and
        # attention-weighted page values), against oracle-mass, which minimises the dropped mass only
        "oracle-err10": (.10, "oerr", False), "clustered-oracle-err10": (.10, "oerr", True),
+       # value-weighted (weighted-MSE) page scores, THEORY.md 13: dropping page p adds A_p (o_S - mu^v_p(q)) to the error, so
+       # rank by log A_p + log |mu^v_p(q) - o| instead of log A_p. owm: true masses, attention-weighted page values and output
+       # (oracle of the diagonal model); vw: Glance's estimate, plain page value means, output estimated from the exact
+       # window + page 0 and the estimated pages
+       "owm10": (.10, "owm", False), "clustered-owm10": (.10, "owm", True),
+       "vw10": (.10, "vw", False), "clustered-vw10": (.10, "vw", True),
+       # low-rank weighted-MSE error model (THEORY.md 13): |e|^2 ~ |sum_D A_p c_p|^2 + sum_D A_p^2 |d_p - B c_p|^2, d_p = mu^v_p - o,
+       # c_p = B^T d_p, B = top-r PCA of the head's page value means; greedy page selection. olr: true masses/values/output
+       # (oracle of the model); vlr: Glance estimate, plain page value means, estimated output. r = 0 is the diagonal model.
+       **{f"{c}{m}{r}-10": (.10, m, c == "clustered-", r) for c in ("", "clustered-") for m in ("olr", "vlr") for r in (0, 4, 16)},
+       # vex: the exact error form (full value dimension, o_S not o) on Glance's estimates; greedy like oracle-err
+       "vex10": (.10, "vex", False), "clustered-vex10": (.10, "vex", True),
        # Granite diagnostics: larger variance weight; half the pages by the Glance score, half by the Quest bound
        "sig1-10": (.10, "full", False, 1.0), "sig2-10": (.10, "full", False, 2.0), "clustered-sig1-10": (.10, "full", True, 1.0), "clustered-sig2-10": (.10, "full", True, 2.0), "union10": (.10, "union", False),
        "clustered-union10": (.10, "union", True),
@@ -167,6 +179,118 @@ def sparse_attention(name, q, k, v, scale, P0):
             elif mode in ("diag", "gmax"):
                 qv = (qh * qh) @ s["var"][h].T                            # (G, e, P) = sum_d q_d^2 var_d
                 sc = qh @ mu.T + (SIG / 2 * qv if mode == "diag" else ZMAX * qv.clamp_min(0).sqrt())
+            elif mode == "vex":
+                vh_ = v[:, h]
+                vbar = v[perm[h], h].view(npg_all, PAGE, -1).mean(1)
+                base = (win | (page_of[h] == 0)[None]) & live
+                z = torch.einsum("ged,prd->gepr", qh, s["U"][h])
+                qn2 = (qh * qh).sum(-1)[..., None]
+                quad = (lr[None, None, :, :RK] * z * z).sum(-1) + lr[None, None, :, RK] * (qn2 - (z * z).sum(-1))
+                lA = qh @ mu.T + SIG / 2 * quad + math.log(PAGE)
+                lw = (qh @ k[:, h].T).masked_fill(~base[None], -math.inf)
+                lAo = lA.masked_fill(~valid[None], -math.inf).clone()
+                lAo[..., 0] = -math.inf
+                M_ = torch.maximum(lw.amax(-1), lAo.amax(-1))[..., None]
+                ew, A_ = (lw - M_).exp(), (lAo - M_).exp()                         # unnormalised exact base, estimated pages
+                Z0, N0 = ew.sum(-1), ew @ vh_
+                o_ = (N0 + A_ @ vbar) / (Z0 + A_.sum(-1))[..., None]               # estimated full output
+                Np = A_[..., None] * vbar                                          # (G, e, P, dv)
+                chosen = (~valid).clone()
+                chosen[:, 0] = True
+                rk = torch.full((e1 - e0, npg_all), -math.inf, device=dev)
+                ii = torch.arange(e1 - e0, device=dev)
+                for st in range(int(m.max())):
+                    on = (N0[:, :, None] + Np) / (Z0[:, :, None] + A_)[..., None]
+                    er = ((on - o_[:, :, None]) ** 2).sum(-1).sum(0).masked_fill(chosen, math.inf)
+                    j = er.argmin(-1)
+                    act = (st < m) & torch.isfinite(er.gather(1, j[:, None])[:, 0])
+                    af = act.float()
+                    N0 = N0 + Np[:, ii, j] * af[None, :, None]
+                    Z0 = Z0 + A_[:, ii, j] * af[None]
+                    chosen[ii[act], j[act]] = True
+                    rk[ii[act], j[act]] = -float(st)
+                sc = rk[None].expand(G, -1, -1).clone()
+            elif mode in ("olr", "vlr"):
+                rr = int(xs[0])
+                vh_ = v[:, h]
+                vpg = v[perm[h], h].view(npg_all, PAGE, -1)
+                vbar = vpg.mean(1)                                                  # (P, dv) plain page value means
+                base = (win | (page_of[h] == 0)[None]) & live
+                if mode == "olr":
+                    lf = (qh @ k[:, h].T).masked_fill(~live[None], -math.inf)
+                    mx_ = lf.amax(-1, keepdim=True)
+                    pu = (lf - mx_).exp()
+                    Zt = pu.sum(-1, keepdim=True)
+                    o_ = pu @ vh_ / Zt
+                    lgp = (qh @ kp[:, h].T).view(G, e1 - e0, npg_all, PAGE)
+                    A_ = torch.logsumexp(lgp, -1).sub(mx_).exp() / Zt               # true normalised page masses (G, e, P)
+                    mup = torch.einsum("gepk,pkd->gepd", torch.softmax(lgp, -1), vpg)
+                else:
+                    z = torch.einsum("ged,prd->gepr", qh, s["U"][h])
+                    qn2 = (qh * qh).sum(-1)[..., None]
+                    quad = (lr[None, None, :, :RK] * z * z).sum(-1) + lr[None, None, :, RK] * (qn2 - (z * z).sum(-1))
+                    lA = qh @ mu.T + SIG / 2 * quad + math.log(PAGE)
+                    lw = (qh @ k[:, h].T).masked_fill(~base[None], -math.inf)
+                    lAo = lA.masked_fill(~valid[None], -math.inf).clone()
+                    lAo[..., 0] = -math.inf
+                    M_ = torch.maximum(lw.amax(-1), lAo.amax(-1))[..., None]
+                    ew, ea = (lw - M_).exp(), (lAo - M_).exp()
+                    Zt = (ew.sum(-1) + ea.sum(-1))[..., None]
+                    o_ = (ew @ vh_ + ea @ vbar) / Zt
+                    A_ = ea / Zt
+                    mup = vbar[None, None].expand(G, e1 - e0, -1, -1)
+                d_ = mup - o_[:, :, None]                                           # (G, e, P, dv) page contrasts
+                cand = valid.clone()
+                cand[:, 0] = False                                                  # page 0 always read
+                Ad = A_ * cand[None]
+                if rr > 0:
+                    vc = vbar[1:] - vbar[1:].mean(0)
+                    B = torch.linalg.svd(vc, full_matrices=False)[2][:rr].T         # (dv, r) shared value basis
+                    cp = d_ @ B                                                     # (G, e, P, r)
+                    res = (d_ * d_).sum(-1) - (cp * cp).sum(-1)
+                else:
+                    cp = d_[..., :0]
+                    res = (d_ * d_).sum(-1)
+                Ec = (Ad[..., None] * cp).sum(2)                                    # coherent dropped error (G, e, r): all dropped
+                Rd = (Ad * Ad * res).sum(2)                                         # independent residual (G, e)
+                chosen = ~cand
+                rk = torch.full((e1 - e0, npg_all), -math.inf, device=dev)
+                ii = torch.arange(e1 - e0, device=dev)
+                for st in range(int(m.max())):
+                    newE = Ec[:, :, None] - Ad[..., None] * cp                      # keep page j: remove it from the dropped set
+                    obj = ((newE * newE).sum(-1) + Rd[:, :, None] - Ad * Ad * res).sum(0).masked_fill(chosen, math.inf)
+                    j = obj.argmin(-1)
+                    act = (st < m) & torch.isfinite(obj.gather(1, j[:, None])[:, 0])
+                    af = act.float()
+                    Ec = Ec - (Ad[:, ii, j][..., None] * cp[:, ii, j]) * af[None, :, None]
+                    Rd = Rd - (Ad[:, ii, j] ** 2 * res[:, ii, j]) * af[None]
+                    chosen[ii[act], j[act]] = True
+                    rk[ii[act], j[act]] = -float(st)
+                sc = rk[None].expand(G, -1, -1).clone()
+            elif mode in ("owm", "vw"):
+                vh_ = v[:, h]
+                vpg = v[perm[h], h].view(npg_all, PAGE, -1)
+                base = (win | (page_of[h] == 0)[None]) & live                      # always read: window + page 0
+                if mode == "owm":
+                    lf = (qh @ k[:, h].T).masked_fill(~live[None], -math.inf)
+                    pu = (lf - lf.amax(-1, keepdim=True)).exp()
+                    o_ = pu @ vh_ / pu.sum(-1, keepdim=True)
+                    lgp = (qh @ kp[:, h].T).view(G, e1 - e0, npg_all, PAGE)
+                    lA = torch.logsumexp(lgp, -1)
+                    mup = torch.einsum("gepk,pkd->gepd", torch.softmax(lgp, -1), vpg)
+                else:
+                    z = torch.einsum("ged,prd->gepr", qh, s["U"][h])
+                    qn2 = (qh * qh).sum(-1)[..., None]
+                    quad = (lr[None, None, :, :RK] * z * z).sum(-1) + lr[None, None, :, RK] * (qn2 - (z * z).sum(-1))
+                    lA = qh @ mu.T + sig / 2 * quad + math.log(PAGE)                # estimated log page mass
+                    mup = vpg.mean(1)[None, None]                                   # (1, 1, P, dv)
+                    lw = (qh @ k[:, h].T).masked_fill(~base[None], -math.inf)       # exact window + page 0
+                    lAo = lA.masked_fill(~valid[None], -math.inf).clone()
+                    lAo[..., 0] = -math.inf                                         # page 0 counted exactly in lw
+                    M_ = torch.maximum(lw.amax(-1), lAo.amax(-1))[..., None]
+                    ew, ea = (lw - M_).exp(), (lAo - M_).exp()
+                    o_ = (ew @ vh_ + ea @ vpg.mean(1)) / (ew.sum(-1) + ea.sum(-1))[..., None]
+                sc = lA + 0.5 * torch.log(((mup - o_[:, :, None]) ** 2).sum(-1) + 1e-12)
             elif mode == "oerr":
                 vh_ = v[:, h]
                 lf = (qh @ k[:, h].T).masked_fill(~live[None], -math.inf)          # (G, e, T)
