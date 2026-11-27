@@ -3,7 +3,7 @@ head attends to the needle, and the cumulant diagnostics.  python experiments/su
 import json, sys
 from collections import defaultdict
 
-NAMES = ["mean", "diag", "lr", "glance", "lrM", "glanceM", "glanceO", "full", "fullz", "lrz", "lrzq", "pmax", "mixz", "quest", "oracle"]
+NAMES = ["mean", "diag", "lr", "glance", "lrM", "glanceM", "glanceO", "full", "fullz", "lrz", "lrzq", "pmax", "mixz", "rem", "remS", "r1", "r2", "r4", "r8", "quest", "oracle"]
 for path in sys.argv[1:]:
     rows = [json.loads(l) for l in open(path)]
     ob = [r for r in rows if r.get("kind") == "obj"]

@@ -26,7 +26,7 @@ from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from sparsepage.summaries import PAGE, RK, summarize
+from sparsepage.summaries import PAGE, RK, summarize, top_dirs
 from sparsepage.clustered import balanced_kmeans, balanced_kmeans_batched
 from sparsepage.qwen import prose_text, resolve_model
 
@@ -83,6 +83,19 @@ def scores(qh, kp, n_pages, QM=None):
     sc["lrzq"] = m1 + sigz(zq) * qlr / 2
     sc["pmax"] = mxl                                                # control: the true page max alone (- log n)
     sc["mixz"] = torch.maximum(m1 + qlr / 4, mxl)                    # control: Glance floored by the true max
+    # finite-sample (random-energy-model) log-mean-exp of n Gaussian logits of variance v: v/2 below the freezing point
+    # v = 2 ln n, sqrt(2 v ln n) - ln n above it (the max takes over). sigma = 1, no tuning; THEORY.md 12
+    ln_n = math.log(PAGE)
+    rem = lambda v: torch.where(v <= 2 * ln_n, v / 2, (2 * v.clamp_min(0) * ln_n).sqrt() - ln_n)
+    sc["rem"] = m1 + rem(qlr)
+    sc["remS"] = m1 + rem(qSq)
+    # covariance rank sweep (sigma = 1): rank-r + isotropic rest, r = 1, 2, 4, 8 (THEORY.md 12)
+    for r_ in (1, 2, 4, 8):
+        Ur, lamr, trr = top_dirs(xc, rk=r_)                          # (P, D, r), (P, r), (P,)
+        resr = ((trr - lamr.sum(-1)) / (D - r_)).clamp_min(0)
+        zr = torch.einsum("ged,pdr->gepr", qh, Ur)
+        qr = (lamr[None, None] * zr * zr).sum(-1) + resr[None, None] * (qn2 - (zr * zr).sum(-1))
+        sc[f"r{r_}"] = m1 + qr / 2
     if QM is not None:   # rank-2 + iso summaries of the keys in the query metric: x = k M^1/2, q' = q M^-1/2 (q'.x = q.k)
         w_, U_ = torch.linalg.eigh(QM.cpu().double())
         w_ = w_.clamp_min(w_.max() * 1e-6)
