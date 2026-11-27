@@ -66,6 +66,23 @@ def scores(qh, kp, n_pages, QM=None):
     ub = qh.clamp_min(0) @ mx.T + qh.clamp_max(0) @ mn.T
     sc = dict(mean=m1, diag=m1 + qdiag / 2, lr=m1 + qlr / 2, glance=m1 + qlr / 4, full=m1 + qSq / 2, quest=ub,
               oracle=L)
+    # tail-aware sigma: sig(z) from the measured law (THEORY.md), z of the page's top key; true max (oracle z) or the
+    # Quest upper bound on it (stored mx/mn), with the rank-2+iso or the exact quadratic form
+    zt_ = torch.tensor([0., 1.25, 1.75, 2.25, 2.75, 3.5, 5., 7., 9., 20.], device=kp.device)
+    sg_ = torch.tensor([0.3, 0.45, 0.68, 0.83, 0.99, 1.26, 1.95, 3.5, 6., 6.], device=kp.device)
+    def sigz(z):
+        z = z.clamp(0, 19.99)
+        i = torch.bucketize(z, zt_).clamp(1, len(zt_) - 1)
+        a, b = zt_[i - 1], zt_[i]
+        return sg_[i - 1] + (sg_[i] - sg_[i - 1]) * (z - a) / (b - a)
+    zo = (mxl + math.log(PAGE) - m1) / qSq.clamp_min(1e-6).sqrt()
+    zl = (mxl + math.log(PAGE) - m1) / qlr.clamp_min(1e-6).sqrt()
+    zq = (ub - m1) / qlr.clamp_min(1e-6).sqrt()
+    sc["fullz"] = m1 + sigz(zo) * qSq / 2
+    sc["lrz"] = m1 + sigz(zl) * qlr / 2
+    sc["lrzq"] = m1 + sigz(zq) * qlr / 2
+    sc["pmax"] = mxl                                                # control: the true page max alone (- log n)
+    sc["mixz"] = torch.maximum(m1 + qlr / 4, mxl)                    # control: Glance floored by the true max
     if QM is not None:   # rank-2 + iso summaries of the keys in the query metric: x = k M^1/2, q' = q M^-1/2 (q'.x = q.k)
         w_, U_ = torch.linalg.eigh(QM.cpu().double())
         w_ = w_.clamp_min(w_.max() * 1e-6)
