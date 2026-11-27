@@ -8,10 +8,12 @@ The page score for a query q (pre-scaled by the softmax scale) is a log-mass est
   ub  = sum_d max(q_d mx_d, q_d mn_d)                                                (no key in the page scores more)
   score = min(est, ub), max over the query heads of the GQA group; page 0 (attention sinks) always opens."""
 import math
+import os
 
 import torch
 
-PAGE, RK, SIG = 128, 2, 0.5
+PAGE, SIG = 128, 0.5
+RK = int(os.environ.get("GLANCE_RK", "2"))   # covariance rank (THEORY.md 12 sweeps it; default 2)
 
 
 _INIT = {}
