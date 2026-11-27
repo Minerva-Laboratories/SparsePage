@@ -34,7 +34,7 @@ for path in sys.argv[1:]:
         top = sorted(R, key=lambda r: -r.get("needle_mass", 0))[: max(1, len(R) // 20)]    # the 5% most needle-attending
         print(f"-- {lay}: mean page-mass recall@10% | needle-mass recall (weighted by needle mass) | on top-5% needle heads")
         avg_ = lambda k: sum(r[k] for r in R) / len(R)
-        for n in NAMES:
+        for n in [x for x in NAMES if f"rec_{x}" in R[0]]:
             rec = sum(r[f"rec_{n}"] for r in R) / len(R)
             nrec = sum(r[f"nrec_{n}"] for r in R) / W if W else float("nan")       # fraction of all needle mass kept
             nt = sum(r[f"nrec_{n}"] for r in top) / sum(r["needle_mass"] for r in top)
