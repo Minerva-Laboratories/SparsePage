@@ -139,6 +139,9 @@ def sparse_attention(name, q, k, v, scale, P0):
     E, Hq, D = q.shape
     T, Hkv, _ = k.shape
     G = Hq // Hkv
+    if name not in CFG and "em:" in name:                             # configurable selection model (PLAN_mechanism.md)
+        pre, cfg_ = name.split("em:", 1)
+        CFG[name] = (.10, "em", pre == "clustered-", dict(kv.split("=") for kv in cfg_.split(";")))
     rho, mode, clustered, *xs = CFG[name]
     sig = xs[0] if xs else SIG
     qall = STATE["qall"]
@@ -183,6 +186,92 @@ def sparse_attention(name, q, k, v, scale, P0):
             elif mode in ("diag", "gmax"):
                 qv = (qh * qh) @ s["var"][h].T                            # (G, e, P) = sum_d q_d^2 var_d
                 sc = qh @ mu.T + (SIG / 2 * qv if mode == "diag" else ZMAX * qv.clamp_min(0).sqrt())
+            elif mode == "em":
+                c_ = {"A": "e", "sig": "0.5", "mu": "m", "o": "e", "obj": "mass", "agg": "max", "var": "0", **xs[0]}
+                sg_ = float(c_["sig"])
+                vh_ = v[:, h]
+                vpg = v[perm[h], h].view(npg_all, PAGE, -1)
+                kpg = kp[:, h].view(npg_all, PAGE, -1)
+                vbar = vpg.mean(1)
+                Uh = s["U"][h]
+                base = (win | (page_of[h] == 0)[None]) & live
+                cand = valid.clone()
+                cand[:, 0] = False
+                lw = (qh @ k[:, h].T).masked_fill(~base[None], -math.inf)          # exact window + page 0 (always read)
+                z = torch.einsum("ged,prd->gepr", qh, Uh)
+                qn2 = (qh * qh).sum(-1)[..., None]
+                vq = (lr[None, None, :, :RK] * z * z).sum(-1) + lr[None, None, :, RK] * (qn2 - (z * z).sum(-1))
+                m_ = qh @ mu.T
+                lgp = (qh @ kp[:, h].T).view(G, e1 - e0, npg_all, PAGE)             # true page logits (oracle inputs only)
+                lAt = torch.logsumexp(lgp, -1)
+                lAe = m_ + sg_ * vq / 2 + math.log(PAGE)
+                lA = (lAt if c_["A"] == "t" else lAe).masked_fill(~cand[None], -math.inf)
+                M_ = torch.maximum(lw.amax(-1), lA.amax(-1))[..., None]
+                ew, Au = (lw - M_).exp(), (lA - M_).exp()                          # unnormalised
+                if c_["mu"] == "t":
+                    muh = torch.einsum("gepk,pkd->gepd", torch.softmax(lgp, -1), vpg)
+                elif c_["mu"] == "tl":
+                    proj = torch.einsum("pnd,prd->pnr", kpg - mu[:, None], Uh)
+                    w_ = torch.einsum("pnv,pnr->prv", vpg - vbar[:, None], proj) / PAGE
+                    muh = vbar[None, None] + torch.einsum("gepr,prv->gepv", z, w_)
+                else:
+                    muh = vbar[None, None].expand(G, e1 - e0, -1, -1)
+                if c_["o"] == "t":
+                    lf = (qh @ k[:, h].T).masked_fill(~live[None], -math.inf)
+                    pu = (lf - lf.amax(-1, keepdim=True)).exp()
+                    o_ = pu @ vh_ / pu.sum(-1, keepdim=True)
+                else:
+                    o_ = (ew @ vh_ + (Au[..., None] * muh).sum(2)) / (ew.sum(-1) + Au.sum(-1))[..., None]
+                Zt = (ew.sum(-1) + Au.sum(-1))[..., None]
+                Ea = Au / Zt                                                        # normalised page masses (G, e, P)
+                d_ = muh - o_[:, :, None]
+                dn = (d_ * d_).sum(-1)
+                Vd = torch.zeros_like(Ea)                                           # diagonal uncertainty per page
+                if c_["var"] in ("m", "mv"):
+                    vc_ = vq.clamp(max=2 * math.log(PAGE))
+                    lVa = 2 * m_ + vc_ + torch.log(torch.expm1(vc_).clamp_min(1e-12)) + math.log(PAGE)
+                    Vd = Vd + ((lVa - 2 * M_).exp() / Zt ** 2) * dn
+                if c_["var"] == "mv":
+                    vc_ = vq.clamp(max=2 * math.log(PAGE))
+                    tau = ((vpg - vbar[:, None]) ** 2).sum(-1).mean(1)
+                    lVv = 2 * m_ + 2 * vc_ + math.log(PAGE) + torch.log(tau.clamp_min(1e-12))[None, None]
+                    Vd = Vd + (lVv - 2 * M_).exp() / Zt ** 2
+                Vd = Vd * cand[None]
+                red = (lambda x: x.sum(0)) if c_["agg"] == "sum" else (lambda x: x.amax(0))
+                ob = c_["obj"]
+                if ob in ("mass", "diag"):
+                    gain = Ea if ob == "mass" else Ea * Ea * dn + Vd                # what keeping page p removes
+                    if ob == "mass" and c_["var"] != "0":
+                        gain = gain + Vd.sqrt()
+                    if ob == "mass" and c_.get("norm", "1") == "0":                 # unnormalised log mass (as Glance)
+                        gain = lA
+                    sc = red(gain).masked_fill(~cand, -math.inf)[None].expand(G, -1, -1).clone()
+                else:
+                    if ob == "ex":
+                        cp, res = d_, torch.zeros_like(dn)
+                    else:
+                        rr = int(ob[2:])
+                        vc0 = vbar[1:] - vbar[1:].mean(0)
+                        B = torch.linalg.svd(vc0, full_matrices=False)[2][:rr].T
+                        cp = d_ @ B
+                        res = dn - (cp * cp).sum(-1)
+                    Ead = Ea * cand[None]
+                    Ec = (Ead[..., None] * cp).sum(2)
+                    Rd = (Ead * Ead * res + Vd).sum(2)
+                    chosen = ~cand
+                    rk = torch.full((e1 - e0, npg_all), -math.inf, device=dev)
+                    ii = torch.arange(e1 - e0, device=dev)
+                    for st in range(int(m.max())):
+                        newE = Ec[:, :, None] - Ead[..., None] * cp
+                        obj = red((newE * newE).sum(-1) + Rd[:, :, None] - Ead * Ead * res - Vd).masked_fill(chosen, math.inf)
+                        j = obj.argmin(-1)
+                        act = (st < m) & torch.isfinite(obj.gather(1, j[:, None])[:, 0])
+                        af = act.float()
+                        Ec = Ec - (Ead[:, ii, j][..., None] * cp[:, ii, j]) * af[None, :, None]
+                        Rd = Rd - (Ead[:, ii, j] ** 2 * res[:, ii, j] + Vd[:, ii, j]) * af[None]
+                        chosen[ii[act], j[act]] = True
+                        rk[ii[act], j[act]] = -float(st)
+                    sc = rk[None].expand(G, -1, -1).clone()
             elif mode == "pexp":
                 var_on, tilt_on = "nov" not in xs[0], "not" not in xs[0][-3:]
                 vh_ = v[:, h]
