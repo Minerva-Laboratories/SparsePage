@@ -49,6 +49,58 @@ SparsePage is the decode-selection component of [HgRT](https://github.com/Minerv
 [DepthSkip](https://github.com/Minerva-Laboratories/DepthSkip) prefill. This repository holds the method on bf16
 pages: the kernels, the reference, the harness, and the design study that led to dropping the unread pages.
 
+## What's new (paper version)
+
+**Paper:** *SparsePage: Training-Free Sparse Decode Attention over Clustered KV Pages for Any Model* (preprint, link to come).
+
+### Clustered pages
+
+After the prefill, the keys of each KV head are regrouped into balanced clusters of exactly 128 tokens. The clustering
+works in the query metric `E[qq^T]^(1/2)`, estimated from the prefill's own queries. K and V are then stored permuted, so
+each cluster is one page.
+- **Kernels unchanged.** Keys are post-RoPE, so attention does not depend on the storage order. The score, select, paged-pass
+  and combine kernels are the same as before.
+- **Quality.**
+  - Qwen3-8B, 10% of pages: perplexity -0.2% / -0.9% at 16K / 32K, against +0.8% / +2.0% for contiguous pages with the same score.
+  - The same setting retrieves 39 of 40 multi-key needles; full attention retrieves 40.
+- **Long context.** Qwen3.5-0.8B, 20% of pages: within 0.3% of the full bf16 cache from 32K to 256K, reading 3.8 of 16 bits.
+  It loses no RULER-style needle at 128K-256K.
+
+### The final score
+
+Rank-8 covariance plus an isotropic remainder, with `sigma = 1` (the Gaussian value) and no cap. Quest's min/max bound
+never binds on the mean, so it was dropped.
+
+### Training-free, any model
+
+Nothing is trained. Page summaries, clusters and selection all come from the model's own keys and prefill queries, so
+SparsePage applies to the softmax-attention layers of an existing checkpoint. That is unlike trained sparse attention such as
+DeepSeek Sparse Attention, Qwen Sparse Attention, NSA and MoBA.
+- **Evaluated on nine checkpoints from four families:**
+  - Qwen3: 0.6B, 4B, 8B;
+  - Granite-3.3: 2B, 8B;
+  - Ministral-3-8B;
+  - Qwen3.5 hybrids: 0.8B, 2B, 9B. Their full-attention layers alternate with Gated DeltaNet layers.
+- **Coverage:** all are GQA, with head sizes 64, 128 and 256.
+- **Not yet run:** MLA, sliding-window and plain multi-head attention models.
+
+### Two runtime modes
+
+| mode | GPU holds | per step | what it buys |
+|---|---|---|---|
+| **compute** | the whole cache, plus summaries | reads only the selected pages | 5.6-9.0x faster per attention call than PyTorch SDPA at 10% of pages (RTX 4050 laptop, 32K-128K) |
+| **memory** | summaries, page 0, exact window, page being filled, optional LRU cache of recent pages | scores the summaries on the GPU, then gathers the selected pages that miss the cache from pinned host memory over PCIe | fits a longer context than VRAM holds |
+
+Measured pieces of the memory mode:
+- **4-bit summaries.** At most 0.0003 NLL per token against fp16 summaries. For Qwen3.5-9B shapes they take 0.29 GiB at
+  1M tokens, against 32 GiB for the bf16 cache.
+- **Page reuse.** A cache of 40% of the pages hits 0.88 of the selections at 10% kept.
+- **PCIe.** A zero-copy gather reaches the link rate, 6.7 GB/s on the laptop.
+
+With bf16 pages the transfer dominates, so this mode buys capacity, not speed. It has not yet been measured end to end.
+
+> The intro and Highlights below describe the first public version (rank-2 score capped by Quest's bound); the section above is current.
+
 > The project was first called **Riffle**. The raw result files in `results/` predate the rename and are kept as they
 > were written; [`results/README.md`](https://github.com/Minerva-Laboratories/SparsePage/blob/main/results/README.md) maps their scheme names to the rows below.
 
