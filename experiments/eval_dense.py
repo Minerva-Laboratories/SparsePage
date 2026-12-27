@@ -25,9 +25,11 @@ from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from sparsepage.summaries import PAGE, RK, SIG, summarize
+from sparsepage.summaries import PAGE, summarize
 from sparsepage.clustered import balanced_kmeans, balanced_kmeans_batched
 from sparsepage.qwen import code_text, doc_windows, prose_text, resolve_model
+# the paper's tables: rank 2 / sigma 0.5 unless GLANCE_RK or a scheme says otherwise; max over the GQA group
+RK, SIG = int(os.environ.get("GLANCE_RK", "2")), 0.5
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
@@ -152,7 +154,7 @@ def sparse_attention(name, q, k, v, scale, P0):
     qall = STATE["qall"]
     perm, page_of, npg_all = page_layout(k, qall, P0, clustered)
     kp = torch.stack([k[perm[h], h] for h in range(Hkv)], 1)        # (Tp, Hkv, D) pages in storage order
-    s = summarize(kp)                                                 # (Hkv, P, ...)
+    s = summarize(kp, rk=RK, bounds=True, gs=False)                                                 # (Hkv, P, ...)
     if mode == "outl":   # bulk + one outlier key per page: the key farthest from the page mean in the query metric
         Gq = Hq // Hkv
         kos = []

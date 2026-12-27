@@ -26,9 +26,10 @@ from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from sparsepage.summaries import PAGE, RK, summarize, top_dirs
+from sparsepage.summaries import PAGE, summarize, top_dirs
 from sparsepage.clustered import balanced_kmeans, balanced_kmeans_batched
 from sparsepage.qwen import prose_text, resolve_model
+RK = int(os.environ.get("GLANCE_RK", "2"))                       # the analysis was run on rank 2
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
@@ -50,7 +51,7 @@ def scores(qh, kp, n_pages, QM=None):
     plus per-page stats."""
     D = kp.shape[-1]
     x = kp.view(n_pages, PAGE, D)
-    s = summarize(kp[:, None])                                       # (1, P, ...)
+    s = summarize(kp[:, None], rk=RK, bounds=True, gs=False)                                       # (1, P, ...)
     mu, U, lr, mx, mn = s["mu"][0], s["U"][0], s["lamres"][0], s["mx"][0], s["mn"][0]
     xc = x - mu[:, None]
     S = xc.transpose(1, 2) @ xc / PAGE                               # (P, D, D) exact covariance
@@ -91,7 +92,7 @@ def scores(qh, kp, n_pages, QM=None):
     sc["remS"] = m1 + rem(qSq)
     # covariance rank sweep (sigma = 1): rank-r + isotropic rest, r = 1, 2, 4, 8 (THEORY.md 12)
     for r_ in (1, 2, 4, 8):
-        Ur, lamr, trr = top_dirs(xc, rk=r_)                          # (P, D, r), (P, r), (P,)
+        Ur, lamr, trr = top_dirs(xc, rk=r_, gs=False)                          # (P, D, r), (P, r), (P,)
         resr = ((trr - lamr.sum(-1)) / (D - r_)).clamp_min(0)
         zr = torch.einsum("ged,pdr->gepr", qh, Ur)
         qr = (lamr[None, None] * zr * zr).sum(-1) + resr[None, None] * (qn2 - (zr * zr).sum(-1))
@@ -101,7 +102,7 @@ def scores(qh, kp, n_pages, QM=None):
         w_ = w_.clamp_min(w_.max() * 1e-6)
         Mh = (U_ @ torch.diag(w_) @ U_.T).float().to(kp.device)        # QM is already M^1/2
         Mih = (U_ @ torch.diag(1 / w_) @ U_.T).float().to(kp.device)
-        sM = summarize((kp @ Mh)[:, None])
+        sM = summarize((kp @ Mh)[:, None], rk=RK, bounds=True, gs=False)
         UM, lrM = sM["U"][0], sM["lamres"][0]
         qq = qh @ Mih
         zM = torch.einsum("ged,prd->gepr", qq, UM)

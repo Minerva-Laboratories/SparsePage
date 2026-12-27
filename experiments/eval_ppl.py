@@ -6,7 +6,7 @@ import json, math, os, time
 
 import torch
 
-from sparsepage import SparsePageCache
+from sparsepage import OLD_READ, SparsePageCache
 from sparsepage.qwen import DEV, Runner, code_text, doc_windows, prose_text
 from sparsepage.clustered import ClusteredPageCache
 from sparsepage.research.tree import Tree
@@ -18,7 +18,12 @@ SRCS = os.environ.get("SPARSEPAGE_SRCS", "prose,code").split(",")
 
 
 def sparsepage(rho, **kw):
-    return lambda Hkv, Tmax: SparsePageCache(Hkv, Tmax, head_dim=R.hd, rho=rho, **kw)
+    kw = {**OLD_READ, **kw, "rho": rho}                  # the sparsepage* schemes: the older read, as named in results/
+    return lambda Hkv, Tmax: SparsePageCache(Hkv, Tmax, head_dim=R.hd, **kw)
+
+
+def final(rho):                                             # the final read (the package defaults)
+    return lambda Hkv, Tmax: SparsePageCache(Hkv, Tmax, head_dim=R.hd, rho=rho)
 
 
 class QuestCache(SparsePageCache):
@@ -26,7 +31,7 @@ class QuestCache(SparsePageCache):
     so min(q.mu, ub) = q.mu and that ablation equals the mean-only score.) PyTorch reference path."""
 
     def __init__(self, *a, **kw):
-        super().__init__(*a, cov=False, bound=True, use_kernel=False, **kw)
+        super().__init__(*a, cov=False, bound=True, use_kernel=False, pages="contiguous", exact_read=0, **kw)
 
     def page_scores(self, q):
         p, qs = self.npg, self._q(q)
@@ -45,7 +50,8 @@ def quest(rho):
 
 
 def clustered(rho, **kw):
-    return lambda Hkv, Tmax: ClusteredPageCache(Hkv, Tmax, head_dim=R.hd, rho=rho, **kw)
+    kw = {**OLD_READ, "cluster_win": 0, **kw, "rho": rho}
+    return lambda Hkv, Tmax: ClusteredPageCache(Hkv, Tmax, head_dim=R.hd, **kw)
 
 
 def tree(**kw):
@@ -55,7 +61,7 @@ def tree(**kw):
     return lambda Hkv, Tmax: T(Hkv, Tmax, head_dim=R.hd, **kw)
 
 
-SCHEMES = {"exact": lambda: sparsepage(1.0), "sparsepage5": lambda: sparsepage(0.05), "sparsepage10": lambda: sparsepage(0.10),
+SCHEMES = {"final10": lambda: final(0.10), "final20": lambda: final(0.20), "exact": lambda: sparsepage(1.0), "sparsepage5": lambda: sparsepage(0.05), "sparsepage10": lambda: sparsepage(0.10),
            "sparsepage20": lambda: sparsepage(0.20), "sparsepage10-bound": lambda: sparsepage(0.10, cov=False),
            "sparsepage10-mean": lambda: sparsepage(0.10, cov=False, bound=False),
            "sparsepage10-est": lambda: sparsepage(0.10, bound=False), "quest5": lambda: quest(0.05), "quest10": lambda: quest(0.10), "quest20": lambda: quest(0.20),
@@ -72,7 +78,7 @@ SCHEMES = {"exact": lambda: sparsepage(1.0), "sparsepage5": lambda: sparsepage(0
            "tree-flat-r04": lambda: tree(rho=0.04), "tree-drop-r04": lambda: tree(rho=0.04, drop=True),
            "tree-usample-r02": lambda: tree(rho=0.02, sample="uniform", sfrac=0.02),
            "tree-isample-r02": lambda: tree(rho=0.02, sample="importance", sfrac=0.02)}
-ORDER = os.environ.get("SPARSEPAGE_SCHEMES", "exact,sparsepage5,sparsepage10,sparsepage20,sparsepage10-bound,sparsepage10-mean").split(",")
+ORDER = os.environ.get("SPARSEPAGE_SCHEMES", "exact,final20,sparsepage5,sparsepage10,sparsepage20,sparsepage10-bound,sparsepage10-mean").split(",")
 tag = MODEL.rstrip("/").split("/")[-1].lower()
 out_p = os.environ.get("SPARSEPAGE_OUT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", tag, "ppl.jsonl"))
 os.makedirs(os.path.dirname(out_p), exist_ok=True)

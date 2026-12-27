@@ -1,23 +1,25 @@
-"""Per-page key summaries (one page = 128 consecutive tokens of one KV head), computed once when a page is written:
+"""Per-page key summaries (one page = 128 tokens of one KV head), computed once when a page is written:
   mu      the page's mean key
   U, lam  its top-RK covariance directions and their variances (subspace iteration on the 128 centered keys)
   res     the isotropic remainder: (trace - sum lam) / (D - RK)
-  mx, mn  per-channel max / min (the Quest bound)
-The page score for a query q (pre-scaled by the softmax scale) is a log-mass estimate of the page:
+The final read (the defaults) scores a page for a query q (pre-scaled by the softmax scale) by a log-mass estimate
   est = q.mu + sig/2 (sum_r lam_r (q.U_r)^2 + res (|q|^2 - sum_r (q.U_r)^2))        (second cumulant, Gaussian keys)
-  ub  = sum_d max(q_d mx_d, q_d mn_d)                                                (no key in the page scores more)
-  score = min(est, ub), max over the query heads of the GQA group; page 0 (attention sinks) always opens.
-That is the earlier score (RK = 2, sig = 0.5, capped). The final score (paper Sec. "final") is est alone with RK = 8 and
-sig = 1, max over the GQA group, page 0 = +inf; its summaries are mu, U, lam, res only (no mx / mn):
-summarize(k, rk=RK_FINAL, bounds=False, gs=True) and final_scores() (reference) / page_scores(..., bound=False)."""
+with RK = 8, sig = 1 and no cap, and combines the query heads of the GQA group with the 'sum' rule: each head's page
+masses are normalised (by the exact mass of page 0 and the recent window plus every page's estimated mass) and summed
+over the group (group_scores). Page 0 (attention sinks) always opens.
+The older read is selectable: RK = 2, sig = 0.5, score = min(est, ub) with Quest's per-channel bound
+ub = sum_d max(q_d mx_d, q_d mn_d) (summarize(k, rk=RK_OLD, bounds=True)), 'max' over the group.
+This module has no package imports, so it can be loaded on its own as a reference."""
 import math
 import os
 
 import torch
 
-PAGE, SIG = 128, 0.5
-RK = int(os.environ.get("GLANCE_RK", "2"))   # covariance rank (THEORY.md 12 sweeps it; default 2)
-RK_FINAL, SIG_FINAL = 8, 1.0                 # the final score: rank 8, sigma 1, no cap
+PAGE = 128
+RK_FINAL, SIG_FINAL = 8, 1.0                                    # the final read
+RK_OLD, SIG_OLD = 2, 0.5                                        # the older capped score
+RK = int(os.environ.get("GLANCE_RK", str(RK_FINAL)))            # default covariance rank
+SIG = SIG_FINAL
 
 
 _INIT = {}
@@ -50,10 +52,10 @@ def _orth_gs(A):
     return torch.stack(cols, -1)
 
 
-def top_dirs(X, rk=RK, iters=6, gs=False):
+def top_dirs(X, rk=RK, iters=6, gs=True):
     """X (B, n, D) centered rows -> U (B, D, rk) top covariance directions, lam (B, rk), total variance (B,).
     Subspace iteration from a fixed random start (seed 0, cached per shape so no generator is created per call).
-    gs=True orthonormalizes with Gram-Schmidt at every rank (no solver call); gs=False keeps the original behaviour
+    gs=True (default) orthonormalizes with Gram-Schmidt at every rank (no solver call); gs=False is the older behaviour
     (Gram-Schmidt at rank 2, torch.linalg.qr otherwise), which the research scripts' numbers were produced with."""
     B, n, D = X.shape
     orth = _orth_gs if gs else _orth
@@ -68,9 +70,9 @@ def top_dirs(X, rk=RK, iters=6, gs=False):
     return U, (XU * XU).sum(1) / n, (X * X).sum((1, 2)) / n
 
 
-def summarize(k, rk=None, bounds=True, gs=False):
-    """k (P*PAGE, Hkv, D) keys of whole pages -> dict of (Hkv, P, ...) summaries (fp32). rk defaults to RK (GLANCE_RK);
-    bounds=False skips the per-channel max / min (the final score does not read them); gs: see top_dirs."""
+def summarize(k, rk=None, bounds=False, gs=True):
+    """k (P*PAGE, Hkv, D) keys of whole pages -> dict of (Hkv, P, ...) summaries (fp32). rk defaults to RK (8;
+    GLANCE_RK); bounds=True adds the per-channel max / min (only the older capped score reads them); gs: see top_dirs."""
     rk = RK if rk is None else rk
     T, Hkv, D = k.shape
     P = T // PAGE
@@ -84,10 +86,10 @@ def summarize(k, rk=None, bounds=True, gs=False):
     return s
 
 
-def page_scores(q_s, mu, U, lamres, mx, mn, cov=True, bound=True, sig=SIG, q_b=None):
-    """PyTorch reference. q_s (Hkv, G, D) query in the summaries' domain (scaled), q_b the same in the bound's domain
-    (defaults to q_s); summaries (Hkv, P, ...), rank taken from lamres (Hkv, P, rank + 1); mx, mn unused (may be None)
-    when bound=False. Returns (Hkv, P) with page 0 = +inf."""
+def head_estimates(q_s, mu, U, lamres, mx=None, mn=None, cov=True, bound=False, sig=SIG, q_b=None):
+    """Per query head estimates (Hkv, G, P). q_s (Hkv, G, D) query in the summaries' domain (scaled), q_b the same in
+    the bound's domain (defaults to q_s); summaries (Hkv, P, ...), rank taken from lamres (Hkv, P, rank + 1); mx, mn are
+    read only when bound=True."""
     q_b = q_s if q_b is None else q_b
     rk = lamres.shape[-1] - 1
     est = torch.einsum("hgd,hpd->hgp", q_s, mu.float())
@@ -101,16 +103,40 @@ def page_scores(q_s, mu, U, lamres, mx, mn, cov=True, bound=True, sig=SIG, q_b=N
         ub = (torch.einsum("hgd,hpd->hgp", q_b.clamp_min(0), mx.float())
               + torch.einsum("hgd,hpd->hgp", q_b.clamp_max(0), mn.float()))
         est = torch.minimum(est, ub)
-    sc = est.amax(1)
+    return est
+
+
+def group_scores(est, heads="sum", base=None):
+    """(Hkv, G, P) per-head log-mass estimates -> (Hkv, P) page scores of the KV head, page 0 = +inf.
+      'sum' (final read): logZ_g = logaddexp(base_g, lse_{p>=1}(est_g(p) + ln 128)); score(p) = lse_g(est_g(p) + ln 128
+                          - logZ_g), the log of the page's normalised mass summed over the group. base (Hkv, G) is the
+                          lse of the exact logits over page 0 and the recent window (None: no exact part).
+      'max' (older read): max_g est_g(p)."""
+    assert heads in ("sum", "max"), heads
+    if heads == "max":
+        sc = est.amax(1)
+    else:
+        e = est + math.log(PAGE)
+        logZ = torch.logsumexp(e[..., 1:], -1)
+        if base is not None:
+            logZ = torch.logaddexp(base, logZ)
+        sc = torch.logsumexp(e - logZ[..., None], 1)
     sc[:, 0] = math.inf
     return sc
 
 
-def final_scores(q, mu, U, lamres, sig=SIG_FINAL):
-    """PyTorch reference of the final score, written out per page from the formula (independent of page_scores):
-    est_p(q) = q.mu_p + sig/2 (sum_r lam_{p,r} (q.U_{p,r})^2 + nu_p (|q|^2 - sum_r (q.U_{p,r})^2)),
-    s_p = max over the GQA group of est_p, page 0 = +inf, no cap. q (Hkv, G, D) scaled by 1/sqrt(D); mu (Hkv, P, D),
-    U (Hkv, P, R, D), lamres (Hkv, P, R + 1) = [lam_1..lam_R, nu]. Computed in fp64, returned fp32 (Hkv, P)."""
+def page_scores(q_s, mu, U, lamres, mx=None, mn=None, cov=True, bound=False, sig=SIG, q_b=None, heads=None, base=None):
+    """PyTorch reference, (Hkv, P) with page 0 = +inf: head_estimates, then group_scores. heads None: 'sum', or 'max'
+    with the older capped score (bound=True)."""
+    heads = heads or ("max" if bound else "sum")
+    return group_scores(head_estimates(q_s, mu, U, lamres, mx, mn, cov, bound, sig, q_b), heads, base)
+
+
+def final_scores(q, mu, U, lamres, sig=SIG_FINAL, heads="sum", base=None):
+    """PyTorch reference of the final score, written out per page from the formula (independent of page_scores), in fp64:
+    est_g(p) = q_g.mu_p + sig/2 (sum_r lam_{p,r} (q_g.U_{p,r})^2 + nu_p (|q_g|^2 - sum_r (q_g.U_{p,r})^2)), no cap;
+    heads / base as in group_scores; page 0 = +inf. q (Hkv, G, D) scaled by 1/sqrt(D); mu (Hkv, P, D),
+    U (Hkv, P, R, D), lamres (Hkv, P, R + 1) = [lam_1..lam_R, nu]. Returns fp32 (Hkv, P)."""
     q, mu, U, lr = q.double(), mu.double(), U.double(), lamres.double()
     R = U.shape[2]
     y = torch.einsum("hgd,hprd->hgpr", q, U)                                  # q . U_{p,r}
@@ -119,6 +145,4 @@ def final_scores(q, mu, U, lamres, sig=SIG_FINAL):
     qn2 = (q * q).sum(-1)                                                     # |q|^2, (Hkv, G)
     est = (torch.einsum("hgd,hpd->hgp", q, mu)
            + sig / 2 * ((lam[:, None] * y2).sum(-1) + nu[:, None] * (qn2[..., None] - y2.sum(-1))))
-    s = est.amax(1).float()
-    s[:, 0] = math.inf
-    return s
+    return group_scores(est, heads, None if base is None else base.double()).float()

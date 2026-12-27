@@ -4,7 +4,7 @@ import math
 import pytest
 import torch
 
-from sparsepage import PAGE, RK, SparsePageCache, page_scores, summarize, top_dirs
+from sparsepage import OLD_READ, PAGE, RK_OLD as RK, SparsePageCache, page_scores, summarize, top_dirs
 
 H, D = 2, 128
 
@@ -26,7 +26,7 @@ def test_top_dirs_recovers_planted_subspace():
     X = (torch.randn(B, n, RK, generator=g) * torch.tensor([5.0, 3.0])) @ basis.transpose(1, 2)
     X = X + 0.01 * torch.randn(B, n, D, generator=g)
     X = X - X.mean(1, keepdim=True)
-    U, lam, tr = top_dirs(X)
+    U, lam, tr = top_dirs(X, rk=RK)
     overlap = (basis.transpose(1, 2) @ U).square().sum((1, 2))           # = RK when the subspaces coincide
     assert torch.allclose(overlap, torch.full((B,), float(RK)), atol=1e-3)
     assert torch.all(lam.sum(-1) <= tr + 1e-4)
@@ -36,10 +36,10 @@ def test_mean_score_and_bound():
     """cov off: the estimate is the page's mean logit; with a huge sigma the min() returns the bound, which no key in
     the page exceeds."""
     K, V, q = _kv(8 * PAGE)
-    s = summarize(K)
+    s = summarize(K, rk=RK, bounds=True)
     qs = (q * D ** -0.5).view(H, 4, D)
     logits = torch.einsum("hgd,thd->hgt", qs, K).view(H, 4, 8, PAGE)
-    mean = page_scores(qs, s["mu"], s["U"], s["lamres"], s["mx"], s["mn"], cov=False, bound=False)
+    mean = page_scores(qs, s["mu"], s["U"], s["lamres"], s["mx"], s["mn"], cov=False, bound=False, heads="max")
     assert torch.allclose(mean[:, 1:], logits.mean(-1).amax(1)[:, 1:], atol=1e-4)
     ub = page_scores(qs, s["mu"], s["U"], s["lamres"], s["mx"], s["mn"], cov=True, bound=True, sig=1e9)
     assert torch.all(ub[:, 1:] >= logits.amax(-1).amax(1)[:, 1:] - 1e-4) and torch.isinf(ub[:, 0]).all()
@@ -65,12 +65,12 @@ def test_append_matches_prefill():
     for t in range(200, len(K)):
         b.append(K[t:t + 1], V[t:t + 1])
     assert a.npg == b.npg == (len(K) - 128) // PAGE
-    assert torch.allclose(a.mu.float(), b.mu.float()) and torch.allclose(a.attend(q), b.attend(q), atol=1e-6)
+    assert torch.allclose(a.mu, b.mu, atol=1e-6) and torch.allclose(a.attend(q), b.attend(q), atol=1e-5)
 
 
 def test_window_and_open_count():
     K, V, q = _kv(10 * PAGE + 5)
-    c = SparsePageCache(H, 4096, head_dim=D, rho=0.1, device="cpu")
+    c = SparsePageCache(H, 4096, head_dim=D, device="cpu", **OLD_READ)
     c.prefill(K, V)
     assert c.npg == 9 and c.n_open() == 1                    # window = last 133 tokens; ceil(0.1 * 9) = 1 page (the sink)
     c.attend(q)
@@ -82,12 +82,14 @@ def test_window_and_open_count():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("T,rho", [(64, 0.1), (5 * PAGE + 3, 0.5), (60 * PAGE + 77, 0.1), (60 * PAGE, 1.0)])
-def test_kernels_match_reference(head_dim, T, rho):
+@pytest.mark.parametrize("opts", [{}, OLD_READ, dict(heads="max", summary_bits=16), dict(summary_bits=4)],
+                         ids=["final", "old", "final-max-kernel", "final-s4"])
+def test_kernels_match_reference(head_dim, T, rho, opts):
     global D
     D0, D = D, head_dim
     try:
         K, V, q = _kv(T, dev="cuda")
-        c = SparsePageCache(H, T + 256, head_dim=head_dim, rho=rho, device="cuda")
+        c = SparsePageCache(H, T + 256, head_dim=head_dim, device="cuda", **{**opts, "rho": rho, "exact_read": 0})
         c.prefill(K, V)
         ref = c.attend_ref(q)
         sel_ref = c.last_sel
@@ -106,9 +108,10 @@ def test_kernels_match_reference(head_dim, T, rho):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
-def test_kernel_path_is_graph_capturable():
+@pytest.mark.parametrize("opts", [{}, OLD_READ], ids=["final", "old"])
+def test_kernel_path_is_graph_capturable(opts):
     K, V, q = _kv(40 * PAGE, dev="cuda")
-    c = SparsePageCache(H, 48 * PAGE, head_dim=D, rho=0.2, device="cuda")
+    c = SparsePageCache(H, 48 * PAGE, head_dim=D, device="cuda", **{**opts, "rho": 0.2})
     c.prefill(K, V)
     eager = c.attend_kernel(q).clone()
     s = torch.cuda.Stream()

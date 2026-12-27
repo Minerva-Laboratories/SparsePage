@@ -1,15 +1,14 @@
-"""Clustered pages (research): after the prefill, the keys of the summarized region (pages 1 .. npg-1; page 0 keeps the
-attention sinks) are grouped per KV head into balanced clusters of exactly PAGE tokens, in the query metric
-E[q q^T]^(1/2) from the prefill's own queries, and K/V are stored permuted so that each cluster is one page. Keys are
-post-RoPE, so attention does not depend on the storage order. Decode is unchanged (same score, select, paged pass and
-merge kernels); pages that leave the window after the prefill stay contiguous.
+"""Clustered pages (part of the final read; SparsePageCache(pages="clustered"), its default): after the prefill, the
+keys of the summarized region (page 0 keeps the attention sinks) are grouped per KV head into balanced clusters of
+exactly PAGE tokens, in the query metric E[q q^T]^(1/2) from the prefill's own queries, and K/V are stored permuted so
+that each cluster is one page. Keys are post-RoPE, so attention does not depend on the storage order. The score, select,
+paged pass and merge are unchanged.
 
 Balanced clustering: k-means (k = #pages), then capacity-constrained assignment (unassigned tokens propose to their
 nearest cluster with room, each cluster accepts its closest proposers), a few rounds of centroid update + reassignment."""
 import torch
 
-from .cache import SparsePageCache
-from .summaries import PAGE, summarize
+
 
 
 def balanced_kmeans(X, k, cap, iters=8, rounds=4, seed=0):
@@ -46,26 +45,6 @@ def balanced_kmeans(X, k, cap, iters=8, rounds=4, seed=0):
         C = torch.zeros_like(C).index_add_(0, lab, X) / cap
     assert (torch.bincount(lab, minlength=k) == cap).all()
     return lab
-
-
-class ClusteredPageCache(SparsePageCache):
-    def after_prefill(self, qm):
-        if self.npg < 3:
-            return
-        a, b = PAGE, self.npg * PAGE                        # region: pages 1 .. npg-1
-        P = self.npg - 1
-        for h in range(self.Hkv):
-            w, U = torch.linalg.eigh(qm[h].float())
-            QM = U @ torch.diag(w.clamp_min(0).sqrt()) @ U.T
-            X = self.k[h, a:b].float() @ QM
-            lab = balanced_kmeans(X, P, PAGE, seed=h)
-            perm = torch.argsort(lab, stable=True) + a
-            self.k[h, a:b] = self.k[h, perm]
-            self.v[h, a:b] = self.v[h, perm]
-        s = summarize(self.k[:, a:b].transpose(0, 1))
-        self.mu[:, 1:self.npg], self.U[:, 1:self.npg] = s["mu"].half(), s["U"].half()
-        self.lamres[:, 1:self.npg] = s["lamres"]
-        self.mx[:, 1:self.npg], self.mn[:, 1:self.npg] = s["mx"].half(), s["mn"].half()
 
 
 def balanced_kmeans_batched(X, k, cap, iters=2, rounds=2, seed=0):
@@ -163,3 +142,17 @@ def balanced_kmeans_lean(X, k, cap, iters=8, rounds=4, seed=0, chunk=8192, m=16)
         C = torch.zeros_like(C).index_add_(0, lab, X) / cap
     assert (torch.bincount(lab, minlength=k) == cap).all()
     return lab
+
+
+def query_metric(q, Hkv, stride=4):
+    """prefill queries (Hkv * G, T, D) post-RoPE -> E[q q^T] per KV head (Hkv, D, D), from every stride-th position,
+    averaged over the KV head's query group: the argument of SparsePageCache.after_prefill."""
+    x = q[:, ::stride].float().reshape(Hkv, -1, q.shape[-1])
+    return x.transpose(1, 2) @ x / x.shape[1]
+
+
+def __getattr__(name):                      # ClusteredPageCache lives in cache.py (which imports this module)
+    if name == "ClusteredPageCache":
+        from .cache import ClusteredPageCache
+        return ClusteredPageCache
+    raise AttributeError(name)

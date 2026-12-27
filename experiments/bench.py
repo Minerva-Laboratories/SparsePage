@@ -81,7 +81,8 @@ for T in CTX:
         print(f"T={T:8d} sdpa-{name:9s} eager {row['ms_eager'] * 1e3:8.1f} us  graph/call {row['ms_graph_per_call'] * 1e3:8.1f} us", flush=True)
     del Kt, Vt
     for score, rho in [(sc, r) for sc in SCORES for r in [1.0] + RHOS]:
-        c = SparsePageCache(HKV, T + 256, head_dim=D, rho=rho, score=score)
+        c = SparsePageCache(HKV, T + 256, head_dim=D, rho=rho, score=score, heads="max", pages="contiguous",
+                            exact_read=0, summary_bits=16)          # the score kernels (fp16 summaries, max rule)
         c.prefill(K, V)
         row = dict(T=T, Hkv=HKV, D=D, score=score, rho=rho, read_bits=c.read_bits())
         if rho < 1:
