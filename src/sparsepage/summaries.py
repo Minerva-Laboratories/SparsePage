@@ -6,7 +6,10 @@
 The page score for a query q (pre-scaled by the softmax scale) is a log-mass estimate of the page:
   est = q.mu + sig/2 (sum_r lam_r (q.U_r)^2 + res (|q|^2 - sum_r (q.U_r)^2))        (second cumulant, Gaussian keys)
   ub  = sum_d max(q_d mx_d, q_d mn_d)                                                (no key in the page scores more)
-  score = min(est, ub), max over the query heads of the GQA group; page 0 (attention sinks) always opens."""
+  score = min(est, ub), max over the query heads of the GQA group; page 0 (attention sinks) always opens.
+That is the earlier score (RK = 2, sig = 0.5, capped). The final score (paper Sec. "final") is est alone with RK = 8 and
+sig = 1, max over the GQA group, page 0 = +inf; its summaries are mu, U, lam, res only (no mx / mn):
+summarize(k, rk=RK_FINAL, bounds=False, gs=True) and final_scores() (reference) / page_scores(..., bound=False)."""
 import math
 import os
 
@@ -14,6 +17,7 @@ import torch
 
 PAGE, SIG = 128, 0.5
 RK = int(os.environ.get("GLANCE_RK", "2"))   # covariance rank (THEORY.md 12 sweeps it; default 2)
+RK_FINAL, SIG_FINAL = 8, 1.0                 # the final score: rank 8, sigma 1, no cap
 
 
 _INIT = {}
@@ -31,43 +35,67 @@ def _orth(A):
     return torch.stack([u1, b / b.norm(dim=-1, keepdim=True).clamp_min(1e-30)], -1)
 
 
-def top_dirs(X, rk=RK, iters=6):
+def _orth_gs(A):
+    """(B, D, rk) -> orthonormal columns, any rk: classical Gram-Schmidt with one re-orthogonalization pass per column
+    (CGS2, orthogonal to rounding even for the nearly collinear columns of subspace iteration). Plain tensor ops, no
+    solver call, so it is CUDA-graph capturable; equals torch.linalg.qr's Q up to column signs and rounding."""
+    cols = []
+    for j in range(A.shape[-1]):
+        v = A[..., j]
+        if cols:
+            Q = torch.stack(cols, -1)                                          # (B, D, j)
+            for _ in range(2):
+                v = v - (Q @ (Q.transpose(1, 2) @ v[..., None]))[..., 0]
+        cols.append(v / v.norm(dim=-1, keepdim=True).clamp_min(1e-30))
+    return torch.stack(cols, -1)
+
+
+def top_dirs(X, rk=RK, iters=6, gs=False):
     """X (B, n, D) centered rows -> U (B, D, rk) top covariance directions, lam (B, rk), total variance (B,).
-    Subspace iteration from a fixed random start (seed 0, cached per shape so no generator is created per call)."""
+    Subspace iteration from a fixed random start (seed 0, cached per shape so no generator is created per call).
+    gs=True orthonormalizes with Gram-Schmidt at every rank (no solver call); gs=False keeps the original behaviour
+    (Gram-Schmidt at rank 2, torch.linalg.qr otherwise), which the research scripts' numbers were produced with."""
     B, n, D = X.shape
-    key = (B, D, rk, str(X.device))
+    orth = _orth_gs if gs else _orth
+    key = (B, D, rk, str(X.device), gs)
     if key not in _INIT:
         g = torch.Generator(device=X.device).manual_seed(0)
-        _INIT[key] = _orth(torch.randn(B, D, rk, device=X.device, generator=g))
+        _INIT[key] = orth(torch.randn(B, D, rk, device=X.device, generator=g))
     U = _INIT[key]
     for _ in range(iters):
-        U = _orth(X.transpose(1, 2) @ (X @ U) / n)
+        U = orth(X.transpose(1, 2) @ (X @ U) / n)
     XU = X @ U
     return U, (XU * XU).sum(1) / n, (X * X).sum((1, 2)) / n
 
 
-def summarize(k):
-    """k (P*PAGE, Hkv, D) keys of whole pages -> dict of (Hkv, P, ...) summaries (fp32)."""
+def summarize(k, rk=None, bounds=True, gs=False):
+    """k (P*PAGE, Hkv, D) keys of whole pages -> dict of (Hkv, P, ...) summaries (fp32). rk defaults to RK (GLANCE_RK);
+    bounds=False skips the per-channel max / min (the final score does not read them); gs: see top_dirs."""
+    rk = RK if rk is None else rk
     T, Hkv, D = k.shape
     P = T // PAGE
     x = k.float().view(P, PAGE, Hkv, D).permute(2, 0, 1, 3)                  # (Hkv, P, PAGE, D)
     mu = x.mean(2)
-    U, lam, tr = top_dirs((x - mu[:, :, None]).reshape(-1, PAGE, D))
-    res = ((tr - lam.sum(-1)) / (D - RK)).clamp_min(0)
-    return dict(mu=mu, U=U.transpose(1, 2).reshape(Hkv, P, RK, D), lamres=torch.cat([lam, res[:, None]], -1).view(Hkv, P, RK + 1),
-                mx=x.amax(2), mn=x.amin(2))
+    U, lam, tr = top_dirs((x - mu[:, :, None]).reshape(-1, PAGE, D), rk=rk, gs=gs)
+    res = ((tr - lam.sum(-1)) / (D - rk)).clamp_min(0)
+    s = dict(mu=mu, U=U.transpose(1, 2).reshape(Hkv, P, rk, D), lamres=torch.cat([lam, res[:, None]], -1).view(Hkv, P, rk + 1))
+    if bounds:
+        s.update(mx=x.amax(2), mn=x.amin(2))
+    return s
 
 
 def page_scores(q_s, mu, U, lamres, mx, mn, cov=True, bound=True, sig=SIG, q_b=None):
     """PyTorch reference. q_s (Hkv, G, D) query in the summaries' domain (scaled), q_b the same in the bound's domain
-    (defaults to q_s); summaries (Hkv, P, ...). Returns (Hkv, P) with page 0 = +inf."""
+    (defaults to q_s); summaries (Hkv, P, ...), rank taken from lamres (Hkv, P, rank + 1); mx, mn unused (may be None)
+    when bound=False. Returns (Hkv, P) with page 0 = +inf."""
     q_b = q_s if q_b is None else q_b
+    rk = lamres.shape[-1] - 1
     est = torch.einsum("hgd,hpd->hgp", q_s, mu.float())
     if cov:
         z = torch.einsum("hgd,hprd->hgpr", q_s, U.float())
         lr = lamres.float()
         qn2 = (q_s * q_s).sum(-1)[..., None]
-        quad = (lr[:, None, :, :RK] * z * z).sum(-1) + lr[:, None, :, RK] * (qn2 - (z * z).sum(-1))
+        quad = (lr[:, None, :, :rk] * z * z).sum(-1) + lr[:, None, :, rk] * (qn2 - (z * z).sum(-1))
         est = est + sig / 2 * quad
     if bound:
         ub = (torch.einsum("hgd,hpd->hgp", q_b.clamp_min(0), mx.float())
@@ -76,3 +104,21 @@ def page_scores(q_s, mu, U, lamres, mx, mn, cov=True, bound=True, sig=SIG, q_b=N
     sc = est.amax(1)
     sc[:, 0] = math.inf
     return sc
+
+
+def final_scores(q, mu, U, lamres, sig=SIG_FINAL):
+    """PyTorch reference of the final score, written out per page from the formula (independent of page_scores):
+    est_p(q) = q.mu_p + sig/2 (sum_r lam_{p,r} (q.U_{p,r})^2 + nu_p (|q|^2 - sum_r (q.U_{p,r})^2)),
+    s_p = max over the GQA group of est_p, page 0 = +inf, no cap. q (Hkv, G, D) scaled by 1/sqrt(D); mu (Hkv, P, D),
+    U (Hkv, P, R, D), lamres (Hkv, P, R + 1) = [lam_1..lam_R, nu]. Computed in fp64, returned fp32 (Hkv, P)."""
+    q, mu, U, lr = q.double(), mu.double(), U.double(), lamres.double()
+    R = U.shape[2]
+    y = torch.einsum("hgd,hprd->hgpr", q, U)                                  # q . U_{p,r}
+    y2 = y * y
+    lam, nu = lr[..., :R], lr[..., R]
+    qn2 = (q * q).sum(-1)                                                     # |q|^2, (Hkv, G)
+    est = (torch.einsum("hgd,hpd->hgp", q, mu)
+           + sig / 2 * ((lam[:, None] * y2).sum(-1) + nu[:, None] * (qn2[..., None] - y2.sum(-1))))
+    s = est.amax(1).float()
+    s[:, 0] = math.inf
+    return s

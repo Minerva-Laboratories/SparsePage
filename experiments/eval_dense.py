@@ -42,6 +42,9 @@ ap.add_argument("--qchunk", type=int, default=128)
 ap.add_argument("--task", default="ppl", choices=["ppl", "niah"])
 ap.add_argument("--nkeys", type=int, default=4, help="niah: needles per context (one is asked; the others are distractors)")
 ap.add_argument("--depths", default="0.1,0.3,0.5,0.7,0.9")
+ap.add_argument("--variants", default="", help="niah: nuisance variants of each trial for the model's own noise floor, e.g. "
+                "'s-48,s+48,h1,h2' (asked needle shifted by -48/+48 tokens; same needles in another haystack window). Rows "
+                "get scheme '<scheme>~<variant>'; the base trials (and their random stream) are unchanged.")
 args = ap.parse_args()
 dev = os.environ.get("DENSE_DEVICE", "cuda")
 WIN = PAGE
@@ -82,6 +85,8 @@ CFG = {"check": (1.0, "full", False), "sparsepage5": (.05, "full", False), "spar
        # bulk + outlier-key score (THEORY.md: lone peaks); replaces the inert Quest bound's mx/mn
        "outlier10": (.10, "outl", False), "clustered-outlier10": (.10, "outl", True), "outlier20": (.20, "outl", False),
        "clustered-outlier20": (.20, "outl", True), "outlier5": (.05, "outl", False), "clustered-outlier5": (.05, "outl", True)}
+# final score (THEORY.md 16, paper Sec. final): est only (no Quest cap), sigma 1, max over the GQA group; run with GLANCE_RK=8
+CFG.update({f"{c}final{r}": (r / 100, "est", c == "clustered-", 1.0) for c in ("", "clustered-") for r in (2, 5, 10, 20)})
 ZMAX = 2.42
 STATE = {"scheme": "exact", "bits": []}
 PROBE = None          # dict layer -> list of (6, n) tensors when probing (set by drift.py)
@@ -164,7 +169,9 @@ def sparse_attention(name, q, k, v, scale, P0):
     t = torch.arange(T, device=dev)
     out = torch.empty_like(q)
     bits = []
-    summ = 16 * D * (RK + 3) + 32 * (RK + 1) if mode != "quest" else 16 * D * 2   # outl: mx/mn replaced by one key (fewer bits; counted as full here)
+    summ = 16 * D * (RK + 3) + 32 * (RK + 1) if mode != "quest" else 16 * D * 2
+    if "final" in name:                                               # no cap: mu + RK directions, no per-channel max/min
+        summ = 16 * D * (RK + 1) + 32 * (RK + 1)   # outl: mx/mn replaced by one key (fewer bits; counted as full here)
     for e0 in range(0, E, args.qchunk):
         e1 = min(E, e0 + args.qchunk)
         qpos = torch.arange(T - E + e0, T - E + e1, device=dev)
@@ -586,7 +593,7 @@ WORDS = ("amber anchor apple arrow aspen badger banjo basil beacon birch bison b
          "sapphire spruce summit tango thistle tiger topaz tulip velvet violet walnut willow zephyr").split()
 
 
-def niah_trials(tok, text, L, n_trials, depths, nkeys, seed):
+def niah_trials(tok, text, L, n_trials, depths, nkeys, seed, variants=()):
     """RULER-style multikey needle in a haystack: nkeys needles 'One of the special magic numbers for <key> is: <7
     digits>.' at random depths (the asked one at the given depth), WikiText-2 prose as the haystack, the question at the
     end. Returns (ids, answer token span) per trial; the answer is scored by greedy exact match through the cache."""
@@ -605,18 +612,26 @@ def niah_trials(tok, text, L, n_trials, depths, nkeys, seed):
             a = tok(" " + nums[0], add_special_tokens=False)["input_ids"]
             nh = L - len(q) - len(a) - sum(map(len, needles))
             s0 = rng.randrange(0, len(hay) - nh)
-            body = hay[s0:s0 + nh]
-            at = {int(d * nh): needles[0]}                       # the asked needle at depth d, distractors at random
-            for nd in needles[1:]:
-                p_ = rng.randrange(0, nh)
-                at[p_] = at.get(p_, []) + nd
-            ids, last = [], 0
-            for p_ in sorted(at):
-                ids += body[last:p_] + at[p_]
-                last = p_
-            ids += body[last:] + q
+            dpos = [rng.randrange(0, nh) for _ in needles[1:]]
+
+            def build(s0_, shift):
+                body = hay[s0_:s0_ + nh]
+                at = {min(max(int(d * nh) + shift, 0), nh): needles[0]}   # the asked needle at depth d, distractors at random
+                for nd, p_ in zip(needles[1:], dpos):
+                    at[p_] = at.get(p_, []) + nd
+                ids, last = [], 0
+                for p_ in sorted(at):
+                    ids += body[last:p_] + at[p_]
+                    last = p_
+                return ids + body[last:] + q
             na = len(a) - (tok.decode(a[:1]) == " ")          # score the digits only: a bare leading space is formatting
-            out.append((d, i, ids + a, na))
+            out.append((d, i, "", build(s0, 0) + a, na))
+            vr = random.Random(f"{seed}-{d}-{i}")              # separate stream: base trials stay identical
+            for v_ in variants:
+                if v_.startswith("s"):
+                    out.append((d, i, v_, build(s0, int(v_[1:])) + a, na))
+                else:
+                    out.append((d, i, v_, build(vr.randrange(0, len(hay) - nh), 0) + a, na))
     return out
 
 
@@ -637,14 +652,16 @@ def main():
     E = args.n
     if args.task == "niah":
         trials = niah_trials(tok, prose_text(), [int(x) for x in args.lens.split(",")][0], args.ndoc,
-                             [float(x) for x in args.depths.split(",")], args.nkeys, seed=1)
-        L = len(trials[0][2])
-        for d, i, ids, na in trials:
+                             [float(x) for x in args.depths.split(",")], args.nkeys, seed=1,
+                             variants=[x for x in args.variants.split(",") if x])
+        L = len(trials[0][3])
+        for d, i, var, ids, na in trials:
             x = torch.tensor(ids, device=dev)[None]
-            for sch in args.schemes.split(","):
+            for sch0 in args.schemes.split(","):
+                sch = f"{sch0}~{var}" if var else sch0
                 if ("niah2", L, f"{d}-{i}", sch) in done:
                     continue
-                STATE.update(scheme=sch, bits=[])
+                STATE.update(scheme=sch0, bits=[])
                 with torch.no_grad():
                     lg = model(input_ids=x[:, :-1], logits_to_keep=E - 1, use_cache=False).logits[0].float()
                 tgt = x[0, -(E - 1):]

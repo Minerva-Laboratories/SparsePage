@@ -110,3 +110,56 @@ def balanced_kmeans_batched(X, k, cap, iters=2, rounds=2, seed=0):
         C = centroids(lab, C)
     assert (torch.stack([torch.bincount(lab[h], minlength=k) for h in range(H)]) == cap).all()
     return lab
+
+
+def balanced_kmeans_lean(X, k, cap, iters=8, rounds=4, seed=0, chunk=8192, m=16):
+    """balanced_kmeans without the (N, k) distance matrix (2 GB per head at 256K tokens): same algorithm, same seeded
+    initialisation; distances in token chunks. The balanced assignment keeps each token's m nearest clusters; a token
+    whose m candidates are all full gets its full distance row recomputed, so every proposal still goes to the nearest
+    cluster with room (identical to balanced_kmeans up to floating-point ties)."""
+    N = X.shape[0]
+    g = torch.Generator(device=X.device).manual_seed(seed)
+    C = X[torch.randperm(N, generator=g, device=X.device)[:k]].clone()
+    x2 = (X * X).sum(-1, keepdim=True)
+    m = min(m, k)
+
+    def dist(C, idx):
+        return x2[idx] - 2 * X[idx] @ C.T + (C * C).sum(-1)[None]
+
+    def chunks():
+        for c0 in range(0, N, chunk):
+            yield slice(c0, min(N, c0 + chunk))
+
+    for _ in range(iters):
+        lab = torch.cat([dist(C, s).argmin(-1) for s in chunks()])
+        S = torch.zeros_like(C).index_add_(0, lab, X)
+        cnt = torch.bincount(lab, minlength=k).float()
+        keep = cnt > 0
+        C[keep] = S[keep] / cnt[keep, None]
+    for _ in range(rounds):
+        tops = [dist(C, s).topk(m, -1, largest=False) for s in chunks()]
+        dm_all = torch.cat([t_.values for t_ in tops]); ci_all = torch.cat([t_.indices for t_ in tops])
+        del tops
+        lab = torch.full((N,), -1, dtype=torch.long, device=X.device)
+        room = torch.full((k,), cap, dtype=torch.long, device=X.device)
+        while (lab < 0).any():
+            un = (lab < 0).nonzero()[:, 0]
+            ci = ci_all[un]
+            du = dm_all[un].masked_fill(room[ci] == 0, float("inf"))
+            dm, j = du.min(-1)
+            ch = ci.gather(1, j[:, None])[:, 0]
+            ex = torch.isinf(dm).nonzero()[:, 0]              # all m candidates full: nearest open cluster, full row
+            for c0 in range(0, len(ex), chunk):
+                e_ = ex[c0:c0 + chunk]
+                d_ = dist(C, un[e_]).masked_fill((room == 0)[None], float("inf"))
+                dm[e_], ch[e_] = d_.min(-1)
+            o = torch.argsort(ch.double() * 1e12 + dm.double().clamp(-1e11, 1e11))
+            un, ch = un[o], ch[o]
+            start = torch.searchsorted(ch, ch)
+            rank = torch.arange(len(ch), device=X.device) - start
+            ok = rank < room[ch]
+            lab[un[ok]] = ch[ok]
+            room -= torch.bincount(ch[ok], minlength=k)
+        C = torch.zeros_like(C).index_add_(0, lab, X) / cap
+    assert (torch.bincount(lab, minlength=k) == cap).all()
+    return lab

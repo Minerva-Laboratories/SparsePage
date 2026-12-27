@@ -8,12 +8,16 @@ synchronization, so it can be captured in a CUDA graph; it passes the page and t
 captured here is valid for the cache length at capture (the kernels' device-side counts, used by HgRT, lift that).
 attend_ref is the PyTorch reference.
 
+score="capped" (default) is the earlier score the paper's latency table times: rank RK (GLANCE_RK, 2; the kernel needs 2),
+sig 0.5, min(est, ub) with per-channel max / min stored. score="final" is the final score: rank 8, sig 1, est alone (no cap,
+no max / min stored or read), its own kernel (score_final).
+
 Shapes: keys / values (T, Hkv, D) for prefill and (1, Hkv, D) for append; queries (Hkv * G, D) post-RoPE, unscaled."""
 import math
 
 import torch
 
-from .summaries import PAGE, RK, SIG, page_scores, summarize
+from .summaries import PAGE, RK, RK_FINAL, SIG, SIG_FINAL, page_scores, summarize
 
 G = 4
 
@@ -25,9 +29,16 @@ def tokens_per_block(n, Hkv, target_blocks=160):
 
 
 class SparsePageCache:
-    def __init__(self, Hkv, Tmax, head_dim=256, rho=0.1, cov=True, bound=True, sig=SIG, window=128, device="cuda",
-                 use_kernel=None):
+    def __init__(self, Hkv, Tmax, head_dim=256, rho=0.1, cov=True, bound=True, sig=None, window=128, device="cuda",
+                 use_kernel=None, score="capped"):
         assert window % PAGE == 0
+        assert score in ("capped", "final"), score
+        self.score_kind = score
+        if score == "final":                    # rank 8, sigma 1 (unless given), est only: no cap, no max / min
+            assert cov, "the final score always uses the covariance term"
+            self.rk, bound, sig = RK_FINAL, False, (SIG_FINAL if sig is None else sig)
+        else:
+            self.rk, sig = RK, (SIG if sig is None else sig)
         self.Hkv, self.D, self.rho, self.cov, self.bound, self.sig, self.window = Hkv, head_dim, rho, cov, bound, sig, window
         self.dev = device
         self.cap = -(-Tmax // PAGE) * PAGE
@@ -35,9 +46,12 @@ class SparsePageCache:
         self.k = torch.zeros(Hkv, self.cap, head_dim, dtype=torch.bfloat16, device=device)
         self.v = torch.zeros_like(self.k)
         f16 = lambda *s: torch.zeros(*s, dtype=torch.float16, device=device)
-        self.mu, self.U = f16(Hkv, npg, head_dim), f16(Hkv, npg, RK, head_dim)
-        self.lamres = torch.zeros(Hkv, npg, RK + 1, device=device)
-        self.mx, self.mn = f16(Hkv, npg, head_dim), f16(Hkv, npg, head_dim)
+        self.mu, self.U = f16(Hkv, npg, head_dim), f16(Hkv, npg, self.rk, head_dim)
+        self.lamres = torch.zeros(Hkv, npg, self.rk + 1, device=device)
+        if score == "final":
+            self.mx = self.mn = None
+        else:
+            self.mx, self.mn = f16(Hkv, npg, head_dim), f16(Hkv, npg, head_dim)
         self.scores = torch.empty(Hkv, npg, device=device)
         self.sel = torch.zeros(Hkv, npg, dtype=torch.int32, device=device)
         self.n = 0              # tokens stored
@@ -55,10 +69,12 @@ class SparsePageCache:
         target = max(0, (self.n - self.window) // PAGE)
         if target > self.npg:
             a, b = self.npg, target
-            s = summarize(self.k[:, a * PAGE:b * PAGE].transpose(0, 1))
+            final = self.score_kind == "final"           # final: rank 8, Gram-Schmidt at every rank, no max / min
+            s = summarize(self.k[:, a * PAGE:b * PAGE].transpose(0, 1), rk=self.rk, bounds=not final, gs=final)
             self.mu[:, a:b], self.U[:, a:b] = s["mu"].half(), s["U"].half()
             self.lamres[:, a:b] = s["lamres"]
-            self.mx[:, a:b], self.mn[:, a:b] = s["mx"].half(), s["mn"].half()
+            if not final:
+                self.mx[:, a:b], self.mn[:, a:b] = s["mx"].half(), s["mn"].half()
             self.npg = target
 
     def prefill(self, k, v):
@@ -76,6 +92,9 @@ class SparsePageCache:
 
     def page_scores(self, q):
         p = self.npg
+        if self.score_kind == "final":
+            return page_scores(self._q(q), self.mu[:, :p], self.U[:, :p], self.lamres[:, :p], None, None, True, False,
+                               self.sig)
         return page_scores(self._q(q), self.mu[:, :p], self.U[:, :p], self.lamres[:, :p], self.mx[:, :p],
                            self.mn[:, :p], self.cov, self.bound, self.sig)
 
@@ -105,8 +124,12 @@ class SparsePageCache:
         qs = self._q(q)
         m = self.n_open()
         if m:
-            e.score(qs, qs, self.mu, self.U, self.lamres, self.mx, self.mn, self.npg, int(self.cov), int(self.bound),
-                    self.sig, self.scores, None)
+            if self.score_kind == "final":
+                e.score_final(qs, self.mu, self.U, self.lamres, self.npg, self.sig, self.scores, None)
+            else:
+                assert self.rk == 2, "the capped score kernel is rank 2 (unset GLANCE_RK or use the reference path)"
+                e.score(qs, qs, self.mu, self.U, self.lamres, self.mx, self.mn, self.npg, int(self.cov), int(self.bound),
+                        self.sig, self.scores, None)
             e.select(self.scores, self.npg, m, self.sel, None, 0.0, None)
         n1 = m * PAGE
         tpb1 = tokens_per_block(max(n1, 1), self.Hkv)
@@ -130,6 +153,6 @@ class SparsePageCache:
         """bits read per cached token per step: opened pages + window in bf16, all summaries."""
         if self.n == 0:
             return 16.0
-        summ = 16 * self.D * ((RK if self.cov else 0) + 1 + (2 if self.bound else 0)) + 32 * (RK + 1)
+        summ = 16 * self.D * ((self.rk if self.cov else 0) + 1 + (2 if self.bound else 0)) + 32 * (self.rk + 1)
         per_head = (self.n_open() * PAGE + self.n - self.npg * PAGE) * 2 * 16 * self.D + self.npg * summ
         return per_head / (2 * self.D) / self.n

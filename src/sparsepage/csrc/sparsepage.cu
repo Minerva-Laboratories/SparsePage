@@ -6,6 +6,11 @@
 //                 sum_d max(q_b,d mx_d, q_b,d mn_d))                                                  [bound]
 //             q_s lives in the summaries' domain (mu, U), q_b in the bound's domain (mx, mn); they are the same tensor
 //             unless the pages are stored in a transformed (e.g. rotated) domain. Page 0 (attention sinks) = +inf.
+//             This is the earlier score (RK = 2, sig 0.5, capped), kept so the paper's latency numbers stay reproducible.
+//   score_final : the final score (RK = 8, sig 1, no cap): max over the G query heads of
+//             q . mu + sig/2 (sum_r lam_r (q . U_r)^2 + res (|q|^2 - sum_r (q . U_r)^2)); no per-channel max/min read.
+//             Warp per page, queries in registers; the 36 dot products (mu + 8 directions, x 4 heads) are reduced with a
+//             butterfly reduce-scatter (31 shuffles for 32 of them) + 4 warp sums instead of 36 x 5 shuffles.
 //   select  : top-m pages per KV head, radix select (4 x 8-bit digits) in shared memory + compaction; no host sync.
 //             With npg_dev the page count is read on the GPU, m = clamp(ceil(rho npg), 1, npg) is derived there and
 //             m * PAGE is published to ntok_dev, so score + select can be captured once and replayed as the page count grows
@@ -30,6 +35,8 @@ constexpr int WARPS = 4;
 constexpr int TILE = 32;
 constexpr int PAGE = 128;
 constexpr int RK = 2;
+constexpr int RKF = 8;                       // rank of the final score
+static_assert(G * RKF == 32, "score_final_k reduce-scatters G x (mu + RKF - 1 directions) = 32 dot products");
 
 template <typename T> __device__ __forceinline__ void load_lane16(const T* src, T* dst) {
   if constexpr (LD == 8) *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
@@ -105,6 +112,77 @@ __global__ void score_k(const float* qs, const float* qb, const __half* mu, cons
       best = fmaxf(best, est);
     }
     if (lane == 0) scores[prow] = (pg == 0) ? INFINITY : best;
+  }
+}
+
+// ------------------------------------------------------------------------------------------- final page scores
+template <int S> __device__ __forceinline__ void rs_stage(float* v, int lane) {
+  const bool up = lane & S;
+#pragma unroll
+  for (int i = 0; i < S; i++) {
+    const float send = up ? v[i] : v[i + S];
+    const float keep = up ? v[i + S] : v[i];
+    v[i] = keep + __shfl_xor_sync(0xffffffff, send, S);
+  }
+}
+
+// mu (Hkv, npg_cap, D) fp16, U (Hkv, npg_cap, RKF, D) fp16, lamres (Hkv, npg_cap, RKF + 1) fp32 = [lam_1..lam_RKF, res].
+// est_g = q_g.mu + sig/2 (sum_r (lam_r - res) y_gr^2 + res |q_g|^2), y_gr = q_g.U_r (same as the formula above).
+__global__ void __launch_bounds__(32 * WARPS) score_final_k(const float* __restrict__ qs, const __half* __restrict__ mu,
+                                                           const __half* __restrict__ U, const float* __restrict__ lamres,
+                                                           int npg, int npg_cap, float sig, float* __restrict__ scores,
+                                                           const int* npg_dev) {
+  const int h = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  if (npg_dev) npg = *npg_dev;
+  float ql[G][LD], qn[G];
+#pragma unroll
+  for (int g = 0; g < G; g++) {
+    float n = 0.f;
+#pragma unroll
+    for (int i = 0; i < LD; i++) { ql[g][i] = qs[(h * G + g) * D + lane * LD + i]; n += ql[g][i] * ql[g][i]; }
+    qn[g] = warp_sum(n);
+  }
+  const int vec_l = lane >> 2, g_l = lane & 3;     // after the reduce-scatter lane l holds vector l/4 (0 = mu, k = U_{k-1}), head l%4
+  float qn_l = qn[0];
+#pragma unroll
+  for (int g = 1; g < G; g++) if (g_l == g) qn_l = qn[g];
+  for (int pg = blockIdx.x * WARPS + w; pg < npg; pg += gridDim.x * WARPS) {
+    const size_t prow = (size_t)h * npg_cap + pg;
+    float v[32], e[G];                             // v[k * G + g]: partial q_g . (mu, U_0 .. U_6)[k]; e[g]: q_g . U_7
+#pragma unroll
+    for (int k = 0; k <= RKF; k++) {
+      __half x[LD];
+      load_lane16((k == 0 ? mu + prow * D : U + (prow * RKF + (k - 1)) * D) + lane * LD, x);
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < LD; i++) a += ql[g][i] * __half2float(x[i]);
+        if (k < RKF) v[k * G + g] = a; else e[g] = a;
+      }
+    }
+    // butterfly reduce-scatter: lane l ends with the warp sum of v[l] (stages as templates so every index is a
+    // compile-time constant and v stays in registers; a runtime-stride loop put v on the stack)
+    rs_stage<16>(v, lane); rs_stage<8>(v, lane); rs_stage<4>(v, lane); rs_stage<2>(v, lane); rs_stage<1>(v, lane);
+    const float* lr = lamres + prow * (RKF + 1);
+    const float res = lr[RKF];
+    const float z = v[0];
+    float t = (vec_l == 0) ? z : 0.5f * sig * (lr[vec_l - 1] - res) * z * z;
+    float y7[G];
+#pragma unroll
+    for (int g = 0; g < G; g++) y7[g] = warp_sum(e[g]);
+    if (vec_l == 0) {
+      float yy = y7[0];
+#pragma unroll
+      for (int g = 1; g < G; g++) if (g_l == g) yy = y7[g];
+      t += 0.5f * sig * ((lr[RKF - 1] - res) * yy * yy + res * qn_l);
+    }
+    t += __shfl_xor_sync(0xffffffff, t, 4);
+    t += __shfl_xor_sync(0xffffffff, t, 8);
+    t += __shfl_xor_sync(0xffffffff, t, 16);       // every lane: est of head l%4
+    t = fmaxf(t, __shfl_xor_sync(0xffffffff, t, 1));
+    t = fmaxf(t, __shfl_xor_sync(0xffffffff, t, 2));
+    if (lane == 0) scores[prow] = (pg == 0) ? INFINITY : t;
   }
 }
 
@@ -311,6 +389,22 @@ void score(torch::Tensor qs, torch::Tensor qb, torch::Tensor mu, torch::Tensor U
       (float)sig, scores.data_ptr<float>(), (const int*)ptr(npg_dev));
 }
 
+void score_final(torch::Tensor qs, torch::Tensor mu, torch::Tensor U, torch::Tensor lamres, int64_t npg, double sig,
+                 torch::Tensor scores, c10::optional<torch::Tensor> npg_dev) {
+  TORCH_CHECK(U.dim() == 4 && U.size(2) == RKF && U.size(3) == D, "score_final: U must be (Hkv, npg_cap, 8, D)");
+  TORCH_CHECK(lamres.size(-1) == RKF + 1, "score_final: lamres must be (Hkv, npg_cap, 9)");
+  TORCH_CHECK(mu.scalar_type() == torch::kHalf && U.scalar_type() == torch::kHalf && lamres.scalar_type() == torch::kFloat &&
+              qs.scalar_type() == torch::kFloat && scores.scalar_type() == torch::kFloat, "score_final: dtypes");
+  TORCH_CHECK(mu.is_contiguous() && U.is_contiguous() && lamres.is_contiguous() && qs.is_contiguous() && scores.is_contiguous(),
+              "score_final: contiguous inputs");
+  const int Hkv = mu.size(0), npg_cap = mu.size(1);
+  if (npg == 0) return;                  // with npg_dev, npg is the upper bound that sizes the grid
+  const int nbx = std::min((int)((npg + WARPS - 1) / WARPS), 48);
+  score_final_k<<<dim3(nbx, Hkv), 32 * WARPS, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      qs.data_ptr<float>(), (const __half*)mu.data_ptr(), (const __half*)U.data_ptr(), lamres.data_ptr<float>(), npg, npg_cap,
+      (float)sig, scores.data_ptr<float>(), (const int*)ptr(npg_dev));
+}
+
 void select_pages(torch::Tensor scores, int64_t npg, int64_t m, torch::Tensor sel, c10::optional<torch::Tensor> npg_dev,
                   double rho, c10::optional<torch::Tensor> ntok_dev) {
   const int Hkv = scores.size(0), npg_cap = scores.size(1);
@@ -344,5 +438,5 @@ void combine(torch::Tensor pm1, torch::Tensor pl1, torch::Tensor pa1, int64_t nb
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("score", &score); m.def("select", &select_pages); m.def("pass_", &pass); m.def("combine", &combine);
+  m.def("score", &score); m.def("score_final", &score_final); m.def("select", &select_pages); m.def("pass_", &pass); m.def("combine", &combine);
 }
