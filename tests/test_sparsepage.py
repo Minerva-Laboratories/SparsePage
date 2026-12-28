@@ -32,6 +32,21 @@ def test_top_dirs_recovers_planted_subspace():
     assert torch.all(lam.sum(-1) <= tr + 1e-4)
 
 
+def test_gram_schmidt_rank8_is_orthonormal_and_matches_qr():
+    g = torch.Generator().manual_seed(1)
+    B, R = 3, 8
+    basis = torch.linalg.qr(torch.randn(B, D, R, generator=g))[0]
+    X = (torch.randn(B, PAGE, R, generator=g) * torch.linspace(6.0, 1.5, R)) @ basis.transpose(1, 2)
+    X = X + 0.01 * torch.randn(B, PAGE, D, generator=g)
+    X = X - X.mean(1, keepdim=True)
+    U, lam, tr = top_dirs(X, rk=R, gs=True)
+    assert torch.allclose(U.transpose(1, 2) @ U, torch.eye(R).expand(B, -1, -1), atol=1e-5)
+    assert torch.allclose((basis.transpose(1, 2) @ U).square().sum((1, 2)), torch.full((B,), float(R)), atol=1e-3)
+    Uq, lamq, _ = top_dirs(X, rk=R, gs=False)                       # torch.linalg.qr: same subspace, same variances
+    assert torch.allclose((Uq.transpose(1, 2) @ U).square().sum((1, 2)), torch.full((B,), float(R)), atol=1e-3)
+    assert torch.allclose(lam.sum(-1), lamq.sum(-1), rtol=1e-4) and torch.all(lam.sum(-1) <= tr + 1e-4)
+
+
 def test_mean_score_and_bound():
     """cov off: the estimate is the page's mean logit; with a huge sigma the min() returns the bound, which no key in
     the page exceeds."""
