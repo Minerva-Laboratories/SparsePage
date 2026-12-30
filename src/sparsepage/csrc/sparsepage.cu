@@ -22,6 +22,7 @@
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <math_constants.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -276,15 +277,36 @@ __global__ void __launch_bounds__(32 * WARPS) pass_k(PassArgs p) {
       qw[w][d] = make_float4(count > g ? q[g * D + d] : 0.f, count > g + 1 ? q[(g + 1) * D + d] : 0.f,
                              count > g + 2 ? q[(g + 2) * D + d] : 0.f, count > g + 3 ? q[(g + 3) * D + d] : 0.f);
     }
-  __syncthreads();
+  // Validate every page touched by this block before reading K or V. The page
+  // list can change on each graph replay, so an eager host check isn't enough.
+  // Fold the vote into the existing block barrier after loading the queries.
+  const int begin = blockIdx.x * p.tokens_per_block;
+  const int end = min(begin + p.tokens_per_block, p.n);
+  bool invalid = false;
+  if (p.pages) {
+    for (int i = begin / PAGE + threadIdx.x; i <= (end - 1) / PAGE; i += blockDim.x) {
+      const int page = p.pages[(size_t)h * p.pages_stride + i];
+      invalid |= static_cast<unsigned>(page) >= static_cast<unsigned>(p.Tcap / PAGE);
+    }
+  }
+  if (__syncthreads_or(invalid)) {
+    // Poison this partial instead of silently dropping a page or substituting
+    // a valid one. The combined result stays nonfinite for that KV head.
+    const size_t ob = ((size_t)blockIdx.x * p.Hkv + h) * p.group + first;
+    for (int e = threadIdx.x; e < count * D; e += blockDim.x) {
+      p.pacc[ob * D + e] = CUDART_NAN_F;
+      if (e < count) p.pm[ob + e] = p.pl[ob + e] = CUDART_NAN_F;
+    }
+    return;
+  }
   float m_run[G], l_run[G], acc[G][LD];
 #pragma unroll
   for (int g = 0; g < G; g++) { m_run[g] = -INFINITY; l_run[g] = 0.f;
 #pragma unroll
     for (int i = 0; i < LD; i++) acc[g][i] = 0.f; }
-  const int per_warp = (p.tokens_per_block + WARPS - 1) / WARPS;
-  const int b0 = blockIdx.x * p.tokens_per_block + w * per_warp;
-  const int b1 = min(min(b0 + per_warp, (int)(blockIdx.x + 1) * p.tokens_per_block), p.n);
+  const int per_warp = 1 + (p.tokens_per_block - 1) / WARPS;
+  const int b0 = begin + min(w * per_warp, end - begin);
+  const int b1 = b0 + min(per_warp, end - b0);
   auto tok_of = [&](int it) -> int {
     if (p.pages) return p.pages[(size_t)h * p.pages_stride + it / PAGE] * PAGE + (it % PAGE);
     return p.t0 + it;
@@ -440,7 +462,7 @@ static void check_tensor(const torch::Tensor& x, const torch::Tensor& ref, at::S
 }
 
 static void check_count(const c10::optional<torch::Tensor>& x, const torch::Tensor& ref) {
-  if (ptr(x)) TORCH_CHECK(x->device() == ref.device() && x->scalar_type() == torch::kInt &&
+  if (x.has_value()) TORCH_CHECK(x->device() == ref.device() && x->scalar_type() == torch::kInt &&
                          x->numel() == 1, "expected one int32 device count");
 }
 
@@ -448,7 +470,7 @@ static void check_score(const torch::Tensor& qs, const torch::Tensor& mu, const 
                         const torch::Tensor& lr, int64_t n, int rank, const torch::Tensor& scores,
                         const c10::optional<torch::Tensor>& count) {
   const auto h = mu.size(0), cap = mu.size(1);
-  TORCH_CHECK(h > 0 && h <= 65535 && n >= 0 && n <= cap && cap <= INT_MAX, "invalid score capacity");
+  TORCH_CHECK(h > 0 && h <= 65535 && n >= 0 && n <= cap && cap <= INT_MAX / PAGE, "invalid score capacity");
   check_tensor(qs, mu, torch::kFloat, {h, G, D}, "score queries");
   check_tensor(mu, mu, torch::kHalf, {h, cap, D}, "means");
   check_tensor(U, mu, torch::kHalf, {h, cap, rank, D}, "directions");
@@ -494,8 +516,9 @@ void score_final(torch::Tensor qs, torch::Tensor mu, torch::Tensor U, torch::Ten
 
 void select_pages(torch::Tensor scores, int64_t npg, int64_t m, torch::Tensor sel, c10::optional<torch::Tensor> npg_dev,
                   double rho, c10::optional<torch::Tensor> ntok_dev) {
-  const int Hkv = scores.size(0), npg_cap = scores.size(1);
-  TORCH_CHECK(Hkv > 0 && npg <= INT_MAX / PAGE && npg >= 0 && npg <= npg_cap && m >= 0 && m <= npg &&
+  const auto Hkv = scores.size(0), npg_cap = scores.size(1);
+  TORCH_CHECK(Hkv > 0 && Hkv <= INT_MAX && npg_cap <= INT_MAX && sel.size(1) <= INT_MAX &&
+              npg <= INT_MAX / PAGE && npg >= 0 && npg <= npg_cap && m >= 0 && m <= npg &&
               sel.size(1) >= m && (!ptr(npg_dev) || (rho > 0 && rho <= 1 &&
               sel.size(1) >= std::ceil(rho * npg))), "invalid page selection capacity");
   check_tensor(scores, scores, torch::kFloat, {Hkv, npg_cap}, "scores");
@@ -518,7 +541,7 @@ void pass_tiled(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, int64_t t0,
           int64_t tile, bool coalesced) {
   TORCH_CHECK(tile == 4 || tile == 8, "query tile must be 4 or 8");
   const auto h = kb.size(0), cap = kb.size(1), group = q.size(1);
-  TORCH_CHECK(h > 0 && h <= 65535 && group > 0 && group <= 65535 * G && cap <= INT_MAX &&
+  TORCH_CHECK(h > 0 && h <= 65535 && group > 0 && group <= 65535 * G && cap <= INT_MAX - TILE &&
               t0 >= 0 && t0 <= cap && n >= 0 && n <= cap - t0 &&
               tokens_per_block > 0 && tokens_per_block <= INT_MAX - n, "invalid read bounds");
   const c10::cuda::CUDAGuard guard(kb.device());
@@ -527,8 +550,9 @@ void pass_tiled(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, int64_t t0,
   TORCH_CHECK((uintptr_t)kb.data_ptr() % 16 == 0 && (uintptr_t)vb.data_ptr() % 16 == 0,
               "K/V require aligned storage");
   check_tensor(vb, kb, torch::kBFloat16, {h, cap, D}, "values");
-  if (ptr(pages)) {
-    TORCH_CHECK(t0 == 0 && n % PAGE == 0 && pages->size(1) >= n / PAGE, "invalid page span");
+  if (pages.has_value()) {
+    TORCH_CHECK(t0 == 0 && n % PAGE == 0 && pages->dim() == 2 && pages->size(1) <= INT_MAX &&
+                pages->size(1) >= n / PAGE, "invalid page span");
     check_tensor(*pages, kb, torch::kInt, {h, pages->size(1)}, "page indices");
   }
   const auto blocks = pm.size(0);
@@ -567,7 +591,7 @@ void combine(torch::Tensor pm1, torch::Tensor pl1, torch::Tensor pa1, int64_t nb
   const auto h = pm1.size(1), group = pm1.size(2);
   const c10::cuda::CUDAGuard guard(pm1.device());
   auto check_set = [&](const torch::Tensor& m, const torch::Tensor& l, const torch::Tensor& a, int64_t n) {
-    TORCH_CHECK(n >= 0 && n <= m.size(0), "invalid partial count");
+    TORCH_CHECK(n >= 0 && n <= m.size(0) && n <= INT_MAX, "invalid partial count");
     check_tensor(m, pm1, torch::kFloat, {m.size(0), h, group}, "maxima");
     check_tensor(l, pm1, torch::kFloat, {m.size(0), h, group}, "denominators");
     check_tensor(a, pm1, torch::kFloat, {m.size(0), h, group, D}, "accumulators");
@@ -576,7 +600,7 @@ void combine(torch::Tensor pm1, torch::Tensor pl1, torch::Tensor pa1, int64_t nb
   check_set(pm2, pl2, pa2, nb2);
   TORCH_CHECK(nb1 + nb2 > 0 && h * group > 0 && h * group <= INT_MAX, "empty read or invalid heads");
   const int HG = h * group;
-  if (ptr(R)) check_tensor(*R, pm1, torch::kFloat, {D, D}, "rotation");
+  if (R.has_value()) check_tensor(*R, pm1, torch::kFloat, {D, D}, "rotation");
   TORCH_CHECK(out.numel() == (int64_t)HG * D, "invalid output size");
   check_tensor(out, pm1, torch::kFloat, out.sizes(), "output");
   combine_k<<<HG, D, 0, c10::cuda::getCurrentCUDAStream()>>>(pm1.data_ptr<float>(), pl1.data_ptr<float>(),
