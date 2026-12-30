@@ -1,4 +1,4 @@
-// SparsePage decode kernels (batch 1, 4-query tiles, head_dim D = SP_HEAD_DIM in {64, 96, 128, 192, 256}).
+// SparsePage decode kernels (batch 1, 4- or 8-query tiles, head_dim D = SP_HEAD_DIM in {64, 96, 128, 192, 256}).
 //
 //   score   : warps grid-stride over pages, each keeping its head's queries in registers; score of a page for a KV head
 //             = max over its G query heads of
@@ -33,7 +33,7 @@
 #endif
 constexpr int D = SP_HEAD_DIM;
 static_assert(D == 64 || D == 96 || D == 128 || D == 192 || D == 256, "unsupported head_dim");
-constexpr int G = 4;  // score specialisation and reader tile, not the logical group size
+constexpr int G = 4;  // score specialisation and default reader tile
 constexpr int LD = D / 32;
 constexpr int WARPS = 4;
 constexpr int TILE = 32;
@@ -248,23 +248,33 @@ struct PassArgs {
   float *pm, *pl, *pacc;                       // (nb, Hkv, G), (nb, Hkv, G, D)
 };
 
+// QH counts queries computed per block. The logical group still supplies a single
+// page list. The optional shared-memory tile transposes the key loads within each
+// warp. Each query accumulates its dimensions and token values in reference order.
+template<int QH, bool STAGE_K>
 __global__ void __launch_bounds__(32 * WARPS) pass_k(PassArgs p) {
+  static_assert(QH == 4 || QH == 8);
+  constexpr int G = QH, PACKS = G / 4;
+  static_assert(D % 32 == 0 && TILE == 32 && WARPS >= PACKS);
   const int h = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  constexpr int QBYTES = D * 16, PBYTES = WARPS * TILE * 16, ACCBYTES = WARPS * G * D * 4;
-  constexpr int SMEM = (QBYTES + PBYTES) > ACCBYTES ? (QBYTES + PBYTES) : ACCBYTES;
+  constexpr int QBYTES = D * G * 4, PBYTES = WARPS * TILE * G * 4, ACCBYTES = WARPS * G * D * 4;
+  constexpr int KBYTES = STAGE_K ? WARPS * 32 * 5 * 16 : 0;
+  constexpr int SMEM = (QBYTES + PBYTES + KBYTES) > ACCBYTES ? (QBYTES + PBYTES + KBYTES) : ACCBYTES;
   __shared__ __align__(16) unsigned char smem[SMEM];
-  float4* qw = reinterpret_cast<float4*>(smem);                                   // q of the 4 heads per dim
-  float4 (*ps)[TILE] = reinterpret_cast<float4(*)[TILE]>(smem + QBYTES);           // probabilities per token
+  float4 (*qw)[D] = reinterpret_cast<float4(*)[D]>(smem);
+  float4 (*ps)[WARPS][TILE] = reinterpret_cast<float4(*)[WARPS][TILE]>(smem + QBYTES);
+  uint4 (*sk)[32][5] = reinterpret_cast<uint4(*)[32][5]>(smem + QBYTES + PBYTES);
   // All tiles for this KV head use the same page list and payload.
   const int first = blockIdx.z * G;
   const int count = min(G, p.group - first);
   const float* q = p.q + ((size_t)h * p.group + first) * D;
-  if (w == 0)
+  if (w < PACKS)
 #pragma unroll
     for (int i = 0; i < LD; i++) {
       const int d = lane * LD + i;
-      qw[d] = make_float4(q[d], count > 1 ? q[D + d] : 0.f,
-                         count > 2 ? q[2 * D + d] : 0.f, count > 3 ? q[3 * D + d] : 0.f);
+      int g = w * 4;
+      qw[w][d] = make_float4(count > g ? q[g * D + d] : 0.f, count > g + 1 ? q[(g + 1) * D + d] : 0.f,
+                             count > g + 2 ? q[(g + 2) * D + d] : 0.f, count > g + 3 ? q[(g + 3) * D + d] : 0.f);
     }
   __syncthreads();
   float m_run[G], l_run[G], acc[G][LD];
@@ -276,32 +286,56 @@ __global__ void __launch_bounds__(32 * WARPS) pass_k(PassArgs p) {
   const int b0 = blockIdx.x * p.tokens_per_block + w * per_warp;
   const int b1 = min(min(b0 + per_warp, (int)(blockIdx.x + 1) * p.tokens_per_block), p.n);
   auto tok_of = [&](int it) -> int {
-    if (p.pages) return p.pages[h * p.pages_stride + it / PAGE] * PAGE + (it % PAGE);
+    if (p.pages) return p.pages[(size_t)h * p.pages_stride + it / PAGE] * PAGE + (it % PAGE);
     return p.t0 + it;
   };
   for (int it0 = b0; it0 < b1; it0 += TILE) {
     const int it = it0 + lane;
     float s[G];
-    if (it < b1) {
-      const size_t row = (size_t)h * p.Tcap + tok_of(it);
-      const uint4* kp = reinterpret_cast<const uint4*>(p.kb + row * D);
 #pragma unroll
-      for (int g = 0; g < G; g++) s[g] = 0.f;
-#pragma unroll 4
-      for (int c = 0; c < D / 8; c++) {
-        const uint4 r = kp[c];
-        const __nv_bfloat16* bf = reinterpret_cast<const __nv_bfloat16*>(&r);
+    for (int g = 0; g < G; g++) s[g] = 0.f;
+    auto key = [&](uint4 r, int c) {
+      const __nv_bfloat16* bf = reinterpret_cast<const __nv_bfloat16*>(&r);
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          const float kv = __bfloat162float(bf[i]);
-          const float4 qq = qw[c * 8 + i];
-          s[0] += qq.x * kv; s[1] += qq.y * kv; s[2] += qq.z * kv; s[3] += qq.w * kv;
+      for (int i = 0; i < 8; i++) {
+        const float kv = __bfloat162float(bf[i]);
+#pragma unroll
+        for (int u = 0; u < PACKS; ++u) {
+          const float4 t = qw[u][c * 8 + i];
+          s[4 * u] += t.x * kv; s[4 * u + 1] += t.y * kv; s[4 * u + 2] += t.z * kv; s[4 * u + 3] += t.w * kv;
         }
       }
-    } else {
+    };
+    if constexpr (STAGE_K) {
+      // Four adjacent lanes load 32 contiguous bf16 values for one token.
+      // The fifth vector pads each row to avoid a 4-way bank conflict.
+      // All lanes participate in both warp barriers, including the last tile.
+#pragma unroll 1
+      for (int c = 0; c < D / 8; c += 4) {
+#pragma unroll
+        for (int v = 0; v < 32; v += 8) {
+          int t = v + lane / 4;
+          uint4 value = {};
+          if (it0 + t < b1) {
+            const size_t row = (size_t)h * p.Tcap + tok_of(it0 + t);
+            value = reinterpret_cast<const uint4*>(p.kb + row * D)[c + lane % 4];
+          }
+          sk[w][t][lane % 4] = value;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int v = 0; v < 4; ++v) key(sk[w][lane][v], c + v);
+        __syncwarp();
+      }
+    } else if (it < b1) {
+      const size_t row = (size_t)h * p.Tcap + tok_of(it);
+      const uint4* kp = reinterpret_cast<const uint4*>(p.kb + row * D);
+#pragma unroll 4
+      for (int c = 0; c < D / 8; c++) key(kp[c], c);
+    }
+    if (it >= b1)
 #pragma unroll
       for (int g = 0; g < G; g++) s[g] = -INFINITY;
-    }
     float pr[G];
 #pragma unroll
     for (int g = 0; g < G; g++) {
@@ -316,17 +350,25 @@ __global__ void __launch_bounds__(32 * WARPS) pass_k(PassArgs p) {
 #pragma unroll
       for (int i = 0; i < LD; i++) acc[g][i] *= sc;
     }
-    ps[w][lane] = make_float4(pr[0], pr[1], pr[2], pr[3]);
+#pragma unroll
+    for (int u = 0; u < PACKS; ++u)
+      ps[u][w][lane] = make_float4(pr[4 * u], pr[4 * u + 1], pr[4 * u + 2], pr[4 * u + 3]);
     __syncwarp();
     const int nt = min(TILE, b1 - it0);
     for (int j = 0; j < nt; j++) {
-      const float4 pj = ps[w][j];
+      float4 pv[PACKS];
+#pragma unroll
+      for (int u = 0; u < PACKS; ++u) pv[u] = ps[u][w][j];
       __nv_bfloat16 b[LD];
       load_lane16(p.vb + ((size_t)h * p.Tcap + tok_of(it0 + j)) * D + lane * LD, b);
 #pragma unroll
       for (int i = 0; i < LD; i++) {
         const float x = __bfloat162float(b[i]);
-        acc[0][i] += pj.x * x; acc[1][i] += pj.y * x; acc[2][i] += pj.z * x; acc[3][i] += pj.w * x;
+#pragma unroll
+        for (int u = 0; u < PACKS; ++u) {
+          float4 pj = pv[u];
+          acc[4 * u][i] += pj.x * x; acc[4 * u + 1][i] += pj.y * x; acc[4 * u + 2][i] += pj.z * x; acc[4 * u + 3][i] += pj.w * x;
+        }
       }
     }
     __syncwarp();
@@ -471,8 +513,10 @@ void select_pages(torch::Tensor scores, int64_t npg, int64_t m, torch::Tensor se
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void pass(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, int64_t t0, int64_t n, c10::optional<torch::Tensor> pages,
-          int64_t tokens_per_block, torch::Tensor pm, torch::Tensor pl, torch::Tensor pacc) {
+void pass_tiled(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, int64_t t0, int64_t n, c10::optional<torch::Tensor> pages,
+          int64_t tokens_per_block, torch::Tensor pm, torch::Tensor pl, torch::Tensor pacc,
+          int64_t tile, bool coalesced) {
+  TORCH_CHECK(tile == 4 || tile == 8, "query tile must be 4 or 8");
   const auto h = kb.size(0), cap = kb.size(1), group = q.size(1);
   TORCH_CHECK(h > 0 && h <= 65535 && group > 0 && group <= 65535 * G && cap <= INT_MAX &&
               t0 >= 0 && t0 <= cap && n >= 0 && n <= cap - t0 &&
@@ -500,8 +544,21 @@ void pass(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, int64_t t0, int64
   p.pm = pm.data_ptr<float>(); p.pl = pl.data_ptr<float>(); p.pacc = pacc.data_ptr<float>();
   const int nb = (n + tokens_per_block - 1) / tokens_per_block;
   if (nb == 0) return;
-  pass_k<<<dim3(nb, p.Hkv, (p.group + G - 1) / G), 32 * WARPS, 0, c10::cuda::getCurrentCUDAStream()>>>(p);
+  dim3 grid(nb, p.Hkv, (p.group + tile - 1) / tile);
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  if (tile == 8) {
+    if (coalesced) pass_k<8, true><<<grid, 32 * WARPS, 0, stream>>>(p);
+    else pass_k<8, false><<<grid, 32 * WARPS, 0, stream>>>(p);
+  } else {
+    if (coalesced) pass_k<4, true><<<grid, 32 * WARPS, 0, stream>>>(p);
+    else pass_k<4, false><<<grid, 32 * WARPS, 0, stream>>>(p);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void pass(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, int64_t t0, int64_t n, c10::optional<torch::Tensor> pages,
+          int64_t tokens_per_block, torch::Tensor pm, torch::Tensor pl, torch::Tensor pacc) {
+  pass_tiled(q, kb, vb, t0, n, pages, tokens_per_block, pm, pl, pacc, 4, false);
 }
 
 void combine(torch::Tensor pm1, torch::Tensor pl1, torch::Tensor pa1, int64_t nb1,
@@ -529,5 +586,6 @@ void combine(torch::Tensor pm1, torch::Tensor pl1, torch::Tensor pa1, int64_t nb
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("score", &score); m.def("score_final", &score_final); m.def("select", &select_pages); m.def("pass_", &pass); m.def("combine", &combine);
+  m.def("score", &score); m.def("score_final", &score_final); m.def("select", &select_pages); m.def("pass_", &pass);
+  m.def("pass_tiled", &pass_tiled); m.def("combine", &combine);
 }

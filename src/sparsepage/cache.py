@@ -20,6 +20,8 @@ Options (default first; the second group is the older read, OLD_READ):
   seed_policy   "legacy"            | "shared_v1": one subspace start for all pages
   stable_pages  False               | stable score ties, read selected pages in page order
   budget_rule   "legacy"            | "decimal": exact ceil on the decimal keep fraction
+  query_tile    4                   | 8, number of query heads per CUDA read tile
+  coalesced_keys False              | load adjacent key vectors together in each warp
 Passing cov or bound (the older score's ablation switches) without `score` selects the capped score.
 
 The kernel path (attend_kernel) runs without host synchronization; it passes the page and token counts from the host, so
@@ -53,7 +55,12 @@ class SparsePageCache:
     def __init__(self, Hkv, Tmax, head_dim=256, rho=KEEP, cov=True, bound=None, sig=None, window=128, device="cuda",
                  use_kernel=None, score=None, heads=None, pages="clustered", exact_read=EXACT_READ, summary_bits=None,
                  cluster_win=CLUSTER_WIN, *, group_size=None, head_map=None, scale=None, seed_policy="legacy",
-                 stable_pages=False, budget_rule="legacy"):
+                 stable_pages=False, budget_rule="legacy", query_tile=4, coalesced_keys=False):
+        if type(query_tile) is not int or query_tile not in (4, 8):
+            raise ValueError("query_tile must be 4 or 8")
+        if type(coalesced_keys) is not bool:
+            raise ValueError("coalesced_keys must be a boolean")
+        self.query_tile, self.coalesced_keys = query_tile, coalesced_keys
         for name, val in (("Hkv", Hkv), ("Tmax", Tmax), ("head_dim", head_dim), ("group_size", group_size)):
             if name == "group_size" and val is None:
                 continue
@@ -310,6 +317,12 @@ class SparsePageCache:
         return (group == G and self.heads == "max" and self.summary_bits == 16 and
                 self.rk == (8 if self.score_kind == "final" else 2) and not self.stable_pages)
 
+    def _read_pass(self, ext, qs, start, n, pages, block, partials):
+        if self.query_tile == 4 and not self.coalesced_keys:
+            ext.pass_(qs, self.k, self.v, start, n, pages, block, *partials)
+        else:
+            ext.pass_tiled(qs, self.k, self.v, start, n, pages, block, *partials, self.query_tile, self.coalesced_keys)
+
     def attend_kernel(self, q):
         from .ext import ext
         qs = self._q(q)
@@ -338,13 +351,13 @@ class SparsePageCache:
         nb1 = -(-n1 // tpb1)
         p1 = self._partials(max(nb1, 1), group)
         if nb1:
-            e.pass_(qs, self.k, self.v, 0, n1, self.sel, tpb1, *p1)
+            self._read_pass(e, qs, 0, n1, self.sel, tpb1, p1)
         w0 = 0 if everything else self.npg * PAGE
         nw = self.n - w0
         nb2 = -(-nw // 64)
         p2 = self._partials(max(nb2, 1), group)
         if nb2:
-            e.pass_(qs, self.k, self.v, w0, nw, None, 64, *p2)
+            self._read_pass(e, qs, w0, nw, None, 64, p2)
         out = torch.empty(self.Hkv * group, self.D, device=self.dev, dtype=torch.float32)
         e.combine(*p1, nb1, *p2, nb2, None, out)
         return self._restore_heads(out)
