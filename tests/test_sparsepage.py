@@ -95,7 +95,7 @@ def test_window_and_open_count():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
-@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("head_dim", [64, 96, 128, 192, 256])
 @pytest.mark.parametrize("T,rho", [(64, 0.1), (5 * PAGE + 3, 0.5), (60 * PAGE + 77, 0.1), (60 * PAGE, 1.0)])
 @pytest.mark.parametrize("opts", [{}, OLD_READ, dict(heads="max", summary_bits=16), dict(summary_bits=4)],
                          ids=["final", "old", "final-max-kernel", "final-s4"])

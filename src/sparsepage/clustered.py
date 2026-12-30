@@ -144,10 +144,34 @@ def balanced_kmeans_lean(X, k, cap, iters=8, rounds=4, seed=0, chunk=8192, m=16)
     return lab
 
 
-def query_metric(q, Hkv, stride=4):
+def _head_order(head_map, Hkv):
+    """Validate the static query-to-KV mapping once, before any device work."""
+    if not isinstance(head_map, (tuple, list)) or not head_map:
+        raise ValueError("head_map must list one KV index for every query head")
+    buckets = [[] for _ in range(Hkv)]
+    for query, kv in enumerate(head_map):
+        if type(kv) is not int or not 0 <= kv < Hkv:
+            raise ValueError("invalid KV head in head_map")
+        buckets[kv].append(query)
+    if any(len(group) != len(buckets[0]) for group in buckets):
+        raise ValueError("head_map requires equal group sizes")
+    return [i for bucket in buckets for i in bucket]
+
+
+def query_metric(q, Hkv, stride=4, *, head_map=None):
     """prefill queries (Hkv * G, T, D) post-RoPE -> E[q q^T] per KV head (Hkv, D, D), from every stride-th position,
     averaged over the KV head's query group: the argument of SparsePageCache.after_prefill."""
-    x = q[:, ::stride].float().reshape(Hkv, -1, q.shape[-1])
+    if type(stride) is not int or stride <= 0 or type(Hkv) is not int or Hkv <= 0:
+        raise ValueError("stride and Hkv must be positive integers")
+    if q.ndim != 3 or not q.numel() or q.shape[0] % Hkv or not q.is_floating_point():
+        raise ValueError("expected floating queries (Hkv * group_size, tokens, head_dim)")
+    x = q[:, ::stride]
+    if head_map is not None:
+        order = _head_order(head_map, Hkv)
+        if len(order) != q.size(0):
+            raise ValueError("query count disagrees with head_map")
+        x = x.index_select(0, torch.tensor(order, device=q.device))
+    x = x.float().reshape(Hkv, -1, q.shape[-1])
     return x.transpose(1, 2) @ x / x.shape[1]
 
 

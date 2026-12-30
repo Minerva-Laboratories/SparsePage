@@ -1,4 +1,4 @@
-// SparsePage decode kernels (batch 1, GQA group G = 4, head_dim D = SP_HEAD_DIM in {128, 256}).
+// SparsePage decode kernels (batch 1, 4-query tiles, head_dim D = SP_HEAD_DIM in {64, 96, 128, 192, 256}).
 //
 //   score   : warps grid-stride over pages, each keeping its head's queries in registers; score of a page for a KV head
 //             = max over its G query heads of
@@ -23,13 +23,17 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <climits>
+#include <cmath>
 
 #ifndef SP_HEAD_DIM
 #define SP_HEAD_DIM 256
 #endif
 constexpr int D = SP_HEAD_DIM;
-static_assert(D == 128 || D == 256, "head_dim must be 128 or 256");
-constexpr int G = 4;
+static_assert(D == 64 || D == 96 || D == 128 || D == 192 || D == 256, "unsupported head_dim");
+constexpr int G = 4;  // score specialisation and reader tile, not the logical group size
 constexpr int LD = D / 32;
 constexpr int WARPS = 4;
 constexpr int TILE = 32;
@@ -40,7 +44,11 @@ static_assert(G * RKF == 32, "score_final_k reduce-scatters G x (mu + RKF - 1 di
 
 template <typename T> __device__ __forceinline__ void load_lane16(const T* src, T* dst) {
   if constexpr (LD == 8) *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
-  else *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
+  else if constexpr (LD == 4) *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
+  else {
+#pragma unroll
+    for (int i = 0; i < LD; i++) dst[i] = src[i];
+  }
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
@@ -56,7 +64,7 @@ __global__ void score_k(const float* qs, const float* qb, const __half* mu, cons
   // grid-stride over pages: each warp keeps its head's queries (and their norms) in registers and scores many
   // pages, so the per-page work is the five 16-byte loads and the reductions, not reloading q
   const int h = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  if (npg_dev) npg = *npg_dev;
+  if (npg_dev) npg = max(0, min(npg, *npg_dev));
   float ql[G][LD], qbl[G][LD], qn[G];
 #pragma unroll
   for (int g = 0; g < G; g++) {
@@ -133,7 +141,7 @@ __global__ void __launch_bounds__(32 * WARPS) score_final_k(const float* __restr
                                                            int npg, int npg_cap, float sig, float* __restrict__ scores,
                                                            const int* npg_dev) {
   const int h = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  if (npg_dev) npg = *npg_dev;
+  if (npg_dev) npg = max(0, min(npg, *npg_dev));
   float ql[G][LD], qn[G];
 #pragma unroll
   for (int g = 0; g < G; g++) {
@@ -199,7 +207,7 @@ __global__ void select_k(const float* scores, int npg, int npg_cap, int m, int* 
   __shared__ unsigned s_prefix, s_mask, s_rem, s_cnt, s_eq;
   const int h = blockIdx.x;
   if (npg_dev) {                         // counts on the GPU: m = clamp(ceil(rho npg), 1, npg); publish m * PAGE tokens
-    npg = *npg_dev;
+    npg = max(0, min(npg, *npg_dev));
     m = min(npg, max(1, (int)ceil(rho * (double)npg)));   // same as Python ceil(rho * npg)
     if (h == 0 && threadIdx.x == 0 && ntok_dev) *ntok_dev = m * PAGE;
   }
@@ -226,14 +234,14 @@ __global__ void select_k(const float* scores, int npg, int npg_cap, int m, int* 
   const unsigned thr = s_prefix, ties = s_rem;
   for (int i = threadIdx.x; i < npg; i += blockDim.x) {
     const unsigned k = keys[i];
-    if (k > thr) sel[h * sel_stride + atomicAdd(&s_cnt, 1u)] = i;
-    else if (k == thr && atomicAdd(&s_eq, 1u) < ties) sel[h * sel_stride + atomicAdd(&s_cnt, 1u)] = i;
+    if (k > thr) sel[(size_t)h * sel_stride + atomicAdd(&s_cnt, 1u)] = i;
+    else if (k == thr && atomicAdd(&s_eq, 1u) < ties) sel[(size_t)h * sel_stride + atomicAdd(&s_cnt, 1u)] = i;
   }
 }
 
 // ------------------------------------------------------------------------------------------- bf16 pass
 struct PassArgs {
-  int Hkv, Tcap, t0, n, tokens_per_block;
+  int Hkv, Tcap, t0, n, tokens_per_block, group;
   const int* pages; int pages_stride;
   const float* q;                              // (Hkv, G, D), pre-multiplied by the softmax scale
   const __nv_bfloat16 *kb, *vb;                // (Hkv, Tcap, D)
@@ -247,11 +255,16 @@ __global__ void __launch_bounds__(32 * WARPS) pass_k(PassArgs p) {
   __shared__ __align__(16) unsigned char smem[SMEM];
   float4* qw = reinterpret_cast<float4*>(smem);                                   // q of the 4 heads per dim
   float4 (*ps)[TILE] = reinterpret_cast<float4(*)[TILE]>(smem + QBYTES);           // probabilities per token
+  // All tiles for this KV head use the same page list and payload.
+  const int first = blockIdx.z * G;
+  const int count = min(G, p.group - first);
+  const float* q = p.q + ((size_t)h * p.group + first) * D;
   if (w == 0)
 #pragma unroll
     for (int i = 0; i < LD; i++) {
       const int d = lane * LD + i;
-      qw[d] = make_float4(p.q[(h * G + 0) * D + d], p.q[(h * G + 1) * D + d], p.q[(h * G + 2) * D + d], p.q[(h * G + 3) * D + d]);
+      qw[d] = make_float4(q[d], count > 1 ? q[D + d] : 0.f,
+                         count > 2 ? q[2 * D + d] : 0.f, count > 3 ? q[3 * D + d] : 0.f);
     }
   __syncthreads();
   float m_run[G], l_run[G], acc[G][LD];
@@ -329,8 +342,8 @@ __global__ void __launch_bounds__(32 * WARPS) pass_k(PassArgs p) {
 #pragma unroll
     for (int i = 0; i < LD; i++) sacc[w][g][lane * LD + i] = acc[g][i];
   __syncthreads();
-  const size_t ob = (size_t)blockIdx.x * p.Hkv + h;
-  for (int e = threadIdx.x; e < G * D; e += blockDim.x) {
+  const size_t ob = ((size_t)blockIdx.x * p.Hkv + h) * p.group + first;
+  for (int e = threadIdx.x; e < count * D; e += blockDim.x) {
     const int g = e / D, dd = e % D;
     float M = -INFINITY;
     for (int ww = 0; ww < WARPS; ww++) M = fmaxf(M, sm[ww][g]);
@@ -340,8 +353,8 @@ __global__ void __launch_bounds__(32 * WARPS) pass_k(PassArgs p) {
         if (sm[ww][g] == -INFINITY) continue;
         const float f = __expf(sm[ww][g] - M); L += sl[ww][g] * f; A += sacc[ww][g][dd] * f;
       }
-    p.pacc[(ob * G + g) * D + dd] = A;
-    if (dd == 0) { p.pm[ob * G + g] = M; p.pl[ob * G + g] = L; }
+    p.pacc[(ob + g) * D + dd] = A;
+    if (dd == 0) { p.pm[ob + g] = M; p.pl[ob + g] = L; }
   }
 }
 
@@ -352,16 +365,16 @@ __global__ void combine_k(const float* pm1, const float* pl1, const float* pa1, 
   const int hg = blockIdx.x, dd = threadIdx.x;
   __shared__ float sa[D];
   float M = -INFINITY;
-  for (int b = 0; b < nb1; b++) M = fmaxf(M, pm1[b * HG + hg]);
-  for (int b = 0; b < nb2; b++) M = fmaxf(M, pm2[b * HG + hg]);
+  for (int b = 0; b < nb1; b++) M = fmaxf(M, pm1[(size_t)b * HG + hg]);
+  for (int b = 0; b < nb2; b++) M = fmaxf(M, pm2[(size_t)b * HG + hg]);
   float L = 0.f, A1 = 0.f, A2 = 0.f;
   for (int b = 0; b < nb1; b++) {
-    const float f = (pm1[b * HG + hg] > -INFINITY) ? __expf(pm1[b * HG + hg] - M) : 0.f;
-    L += pl1[b * HG + hg] * f; A1 += pa1[((size_t)b * HG + hg) * D + dd] * f;
+    const float f = (pm1[(size_t)b * HG + hg] > -INFINITY) ? __expf(pm1[(size_t)b * HG + hg] - M) : 0.f;
+    L += pl1[(size_t)b * HG + hg] * f; A1 += pa1[((size_t)b * HG + hg) * D + dd] * f;
   }
   for (int b = 0; b < nb2; b++) {
-    const float f = (pm2[b * HG + hg] > -INFINITY) ? __expf(pm2[b * HG + hg] - M) : 0.f;
-    L += pl2[b * HG + hg] * f; A2 += pa2[((size_t)b * HG + hg) * D + dd] * f;
+    const float f = (pm2[(size_t)b * HG + hg] > -INFINITY) ? __expf(pm2[(size_t)b * HG + hg] - M) : 0.f;
+    L += pl2[(size_t)b * HG + hg] * f; A2 += pa2[((size_t)b * HG + hg) * D + dd] * f;
   }
   float o = A2;
   if (R) {
@@ -371,70 +384,148 @@ __global__ void combine_k(const float* pm1, const float* pl1, const float* pa1, 
   } else {
     o += A1;
   }
-  out[hg * D + dd] = o / L;
+  out[(size_t)hg * D + dd] = o / L;
 }
 
 // ------------------------------------------------------------------------------------------- host
 static const void* ptr(const c10::optional<torch::Tensor>& t) { return (t.has_value() && t->defined()) ? t->data_ptr() : nullptr; }
 
+// Host checks use tensor metadata only, so captured calls do not synchronise the device.
+static void check_tensor(const torch::Tensor& x, const torch::Tensor& ref, at::ScalarType dtype,
+                         at::IntArrayRef sizes, const char* name) {
+  TORCH_CHECK(x.is_cuda() && x.device() == ref.device() && x.scalar_type() == dtype &&
+              x.is_contiguous() && x.sizes() == sizes, name, ": incompatible device, dtype, strides or shape");
+}
+
+static void check_count(const c10::optional<torch::Tensor>& x, const torch::Tensor& ref) {
+  if (ptr(x)) TORCH_CHECK(x->device() == ref.device() && x->scalar_type() == torch::kInt &&
+                         x->numel() == 1, "expected one int32 device count");
+}
+
+static void check_score(const torch::Tensor& qs, const torch::Tensor& mu, const torch::Tensor& U,
+                        const torch::Tensor& lr, int64_t n, int rank, const torch::Tensor& scores,
+                        const c10::optional<torch::Tensor>& count) {
+  const auto h = mu.size(0), cap = mu.size(1);
+  TORCH_CHECK(h > 0 && h <= 65535 && n >= 0 && n <= cap && cap <= INT_MAX, "invalid score capacity");
+  check_tensor(qs, mu, torch::kFloat, {h, G, D}, "score queries");
+  check_tensor(mu, mu, torch::kHalf, {h, cap, D}, "means");
+  check_tensor(U, mu, torch::kHalf, {h, cap, rank, D}, "directions");
+  TORCH_CHECK((uintptr_t)mu.data_ptr() % 16 == 0 && (uintptr_t)U.data_ptr() % 16 == 0,
+              "summaries require aligned storage");
+  check_tensor(lr, mu, torch::kFloat, {h, cap, rank + 1}, "variances");
+  check_tensor(scores, mu, torch::kFloat, {h, cap}, "page scores");
+  check_count(count, mu);
+}
+
 void score(torch::Tensor qs, torch::Tensor qb, torch::Tensor mu, torch::Tensor U, torch::Tensor lamres,
            torch::Tensor kmx, torch::Tensor kmn, int64_t npg, int64_t cov, int64_t bound, double sig, torch::Tensor scores,
            c10::optional<torch::Tensor> npg_dev) {
   const int Hkv = mu.size(0), npg_cap = mu.size(1);
-  if (npg == 0) return;                  // with npg_dev, npg is the upper bound that sizes the grid
-  const int nbx = std::min((int)((npg + WARPS - 1) / WARPS), 48);      // grid-stride: ~3 blocks per SM per head
+  check_score(qs, mu, U, lamres, npg, RK, scores, npg_dev);
+  check_tensor(qb, mu, torch::kFloat, {Hkv, G, D}, "bound queries");
+  check_tensor(kmx, mu, torch::kHalf, {Hkv, npg_cap, D}, "upper bounds");
+  check_tensor(kmn, mu, torch::kHalf, {Hkv, npg_cap, D}, "lower bounds");
+  TORCH_CHECK((uintptr_t)kmx.data_ptr() % 16 == 0 && (uintptr_t)kmn.data_ptr() % 16 == 0,
+              "bounds require aligned storage");
+  const c10::cuda::CUDAGuard guard(mu.device());
+  if (npg == 0) return;
+  const int nbx = std::min((int)((npg + WARPS - 1) / WARPS), 48);
   score_k<<<dim3(nbx, Hkv), 32 * WARPS, 0, c10::cuda::getCurrentCUDAStream()>>>(
       qs.data_ptr<float>(), qb.data_ptr<float>(), (const __half*)mu.data_ptr(), (const __half*)U.data_ptr(),
       lamres.data_ptr<float>(), (const __half*)kmx.data_ptr(), (const __half*)kmn.data_ptr(), npg, npg_cap, cov, bound,
       (float)sig, scores.data_ptr<float>(), (const int*)ptr(npg_dev));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void score_final(torch::Tensor qs, torch::Tensor mu, torch::Tensor U, torch::Tensor lamres, int64_t npg, double sig,
                  torch::Tensor scores, c10::optional<torch::Tensor> npg_dev) {
-  TORCH_CHECK(U.dim() == 4 && U.size(2) == RKF && U.size(3) == D, "score_final: U must be (Hkv, npg_cap, 8, D)");
-  TORCH_CHECK(lamres.size(-1) == RKF + 1, "score_final: lamres must be (Hkv, npg_cap, 9)");
-  TORCH_CHECK(mu.scalar_type() == torch::kHalf && U.scalar_type() == torch::kHalf && lamres.scalar_type() == torch::kFloat &&
-              qs.scalar_type() == torch::kFloat && scores.scalar_type() == torch::kFloat, "score_final: dtypes");
-  TORCH_CHECK(mu.is_contiguous() && U.is_contiguous() && lamres.is_contiguous() && qs.is_contiguous() && scores.is_contiguous(),
-              "score_final: contiguous inputs");
+  check_score(qs, mu, U, lamres, npg, RKF, scores, npg_dev);
+  const c10::cuda::CUDAGuard guard(mu.device());
   const int Hkv = mu.size(0), npg_cap = mu.size(1);
   if (npg == 0) return;                  // with npg_dev, npg is the upper bound that sizes the grid
   const int nbx = std::min((int)((npg + WARPS - 1) / WARPS), 48);
   score_final_k<<<dim3(nbx, Hkv), 32 * WARPS, 0, c10::cuda::getCurrentCUDAStream()>>>(
       qs.data_ptr<float>(), (const __half*)mu.data_ptr(), (const __half*)U.data_ptr(), lamres.data_ptr<float>(), npg, npg_cap,
       (float)sig, scores.data_ptr<float>(), (const int*)ptr(npg_dev));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void select_pages(torch::Tensor scores, int64_t npg, int64_t m, torch::Tensor sel, c10::optional<torch::Tensor> npg_dev,
                   double rho, c10::optional<torch::Tensor> ntok_dev) {
   const int Hkv = scores.size(0), npg_cap = scores.size(1);
+  TORCH_CHECK(Hkv > 0 && npg <= INT_MAX / PAGE && npg >= 0 && npg <= npg_cap && m >= 0 && m <= npg &&
+              sel.size(1) >= m && (!ptr(npg_dev) || (rho > 0 && rho <= 1 &&
+              sel.size(1) >= std::ceil(rho * npg))), "invalid page selection capacity");
+  check_tensor(scores, scores, torch::kFloat, {Hkv, npg_cap}, "scores");
+  check_tensor(sel, scores, torch::kInt, {Hkv, sel.size(1)}, "selection");
+  check_count(npg_dev, scores);
+  check_count(ntok_dev, scores);
+  const c10::cuda::CUDAGuard guard(scores.device());
   const size_t smem = (size_t)npg * sizeof(unsigned);
-  if (npg == 0 || m == 0) return;
-  if (smem > 48 * 1024) cudaFuncSetAttribute(select_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+  if (!ptr(npg_dev) && (npg == 0 || m == 0)) return;
+  if (smem + 256 * sizeof(unsigned) + 5 * sizeof(unsigned) > 48 * 1024)
+    C10_CUDA_CHECK(cudaFuncSetAttribute(select_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
   select_k<<<Hkv, 1024, smem, c10::cuda::getCurrentCUDAStream()>>>(scores.data_ptr<float>(), npg, npg_cap, m,
                                                                    sel.data_ptr<int>(), sel.size(1), (const int*)ptr(npg_dev),
                                                                    rho, (int*)ptr(ntok_dev));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void pass(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, int64_t t0, int64_t n, c10::optional<torch::Tensor> pages,
           int64_t tokens_per_block, torch::Tensor pm, torch::Tensor pl, torch::Tensor pacc) {
+  const auto h = kb.size(0), cap = kb.size(1), group = q.size(1);
+  TORCH_CHECK(h > 0 && h <= 65535 && group > 0 && group <= 65535 * G && cap <= INT_MAX &&
+              t0 >= 0 && t0 <= cap && n >= 0 && n <= cap - t0 &&
+              tokens_per_block > 0 && tokens_per_block <= INT_MAX - n, "invalid read bounds");
+  const c10::cuda::CUDAGuard guard(kb.device());
+  check_tensor(q, kb, torch::kFloat, {h, group, D}, "queries");
+  check_tensor(kb, kb, torch::kBFloat16, {h, cap, D}, "keys");
+  TORCH_CHECK((uintptr_t)kb.data_ptr() % 16 == 0 && (uintptr_t)vb.data_ptr() % 16 == 0,
+              "K/V require aligned storage");
+  check_tensor(vb, kb, torch::kBFloat16, {h, cap, D}, "values");
+  if (ptr(pages)) {
+    TORCH_CHECK(t0 == 0 && n % PAGE == 0 && pages->size(1) >= n / PAGE, "invalid page span");
+    check_tensor(*pages, kb, torch::kInt, {h, pages->size(1)}, "page indices");
+  }
+  const auto blocks = pm.size(0);
+  TORCH_CHECK(blocks >= (n + tokens_per_block - 1) / tokens_per_block, "insufficient output blocks");
+  check_tensor(pm, kb, torch::kFloat, {blocks, h, group}, "maxima");
+  check_tensor(pl, kb, torch::kFloat, {blocks, h, group}, "denominators");
+  check_tensor(pacc, kb, torch::kFloat, {blocks, h, group, D}, "accumulators");
   PassArgs p{};
+  p.group = group;
   p.Hkv = kb.size(0); p.Tcap = kb.size(1); p.t0 = t0; p.n = n; p.tokens_per_block = tokens_per_block;
   p.pages = (const int*)ptr(pages); p.pages_stride = pages.has_value() ? pages->size(1) : 0;
   p.q = q.data_ptr<float>(); p.kb = (const __nv_bfloat16*)kb.data_ptr(); p.vb = (const __nv_bfloat16*)vb.data_ptr();
   p.pm = pm.data_ptr<float>(); p.pl = pl.data_ptr<float>(); p.pacc = pacc.data_ptr<float>();
   const int nb = (n + tokens_per_block - 1) / tokens_per_block;
   if (nb == 0) return;
-  pass_k<<<dim3(nb, p.Hkv), 32 * WARPS, 0, c10::cuda::getCurrentCUDAStream()>>>(p);
+  pass_k<<<dim3(nb, p.Hkv, (p.group + G - 1) / G), 32 * WARPS, 0, c10::cuda::getCurrentCUDAStream()>>>(p);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void combine(torch::Tensor pm1, torch::Tensor pl1, torch::Tensor pa1, int64_t nb1,
              torch::Tensor pm2, torch::Tensor pl2, torch::Tensor pa2, int64_t nb2, c10::optional<torch::Tensor> R,
              torch::Tensor out) {
-  const int HG = pm1.size(1) * pm1.size(2);
+  const auto h = pm1.size(1), group = pm1.size(2);
+  const c10::cuda::CUDAGuard guard(pm1.device());
+  auto check_set = [&](const torch::Tensor& m, const torch::Tensor& l, const torch::Tensor& a, int64_t n) {
+    TORCH_CHECK(n >= 0 && n <= m.size(0), "invalid partial count");
+    check_tensor(m, pm1, torch::kFloat, {m.size(0), h, group}, "maxima");
+    check_tensor(l, pm1, torch::kFloat, {m.size(0), h, group}, "denominators");
+    check_tensor(a, pm1, torch::kFloat, {m.size(0), h, group, D}, "accumulators");
+  };
+  check_set(pm1, pl1, pa1, nb1);
+  check_set(pm2, pl2, pa2, nb2);
+  TORCH_CHECK(nb1 + nb2 > 0 && h * group > 0 && h * group <= INT_MAX, "empty read or invalid heads");
+  const int HG = h * group;
+  if (ptr(R)) check_tensor(*R, pm1, torch::kFloat, {D, D}, "rotation");
+  TORCH_CHECK(out.numel() == (int64_t)HG * D, "invalid output size");
+  check_tensor(out, pm1, torch::kFloat, out.sizes(), "output");
   combine_k<<<HG, D, 0, c10::cuda::getCurrentCUDAStream()>>>(pm1.data_ptr<float>(), pl1.data_ptr<float>(),
       pa1.data_ptr<float>(), nb1, pm2.data_ptr<float>(), pl2.data_ptr<float>(), pa2.data_ptr<float>(), nb2, HG,
       (const float*)ptr(R), out.data_ptr<float>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

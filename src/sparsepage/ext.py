@@ -3,10 +3,13 @@ import os
 
 import torch
 
+CUDA_HEAD_DIMS = (64, 96, 128, 192, 256)
 _EXT = {}
 
 
 def ext(head_dim: int = 256):
+    if type(head_dim) is not int or head_dim not in CUDA_HEAD_DIMS:
+        raise ValueError(f"CUDA head_dim must be one of {CUDA_HEAD_DIMS}")
     if head_dim not in _EXT:
         from torch.utils.cpp_extension import load
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:           # build for the GPU in this machine

@@ -63,16 +63,24 @@ class LinCache:
 class _Recorder:
     """prefill-only: raw K/V and E[q q^T] per KV head (every 4th query)."""
 
-    def __init__(self, Hkv, Tmax, D):
+    def __init__(self, Hkv, Tmax, D, *, global_stride=False):
+        self.global_stride = global_stride
         self.kraw = torch.zeros(Tmax, Hkv, D, dtype=torch.bfloat16, device=DEV)
         self.vraw = torch.zeros_like(self.kraw)
         self.n, self.Hkv, self.qq, self.nq = 0, Hkv, None, 0
 
     def store(self, k, v, q):
         t = k.shape[0]
+        if t > self.kraw.size(0) - self.n or k.shape != v.shape or k.shape[1:] != self.kraw.shape[1:]:
+            raise ValueError("invalid recorder KV shape or length")
+        if q.ndim != 3 or q.shape[1:] != (t, k.size(-1)) or not q.size(0) or q.size(0) % self.Hkv:
+            raise ValueError("invalid recorder query shape")
+        first = (-self.n) % 4 if self.global_stride else 0
         self.kraw[self.n:self.n + t], self.vraw[self.n:self.n + t] = k, v
         self.n += t
-        x = q[:, ::4].float().reshape(self.Hkv, -1, q.shape[-1])
+        if first >= t:
+            return
+        x = q[:, first::4].float().reshape(self.Hkv, -1, q.shape[-1])
         a = x.transpose(1, 2) @ x
         self.qq = a if self.qq is None else self.qq + a
         self.nq += x.shape[1]
@@ -105,6 +113,8 @@ class Runner:
 
     def _attn(self, a, x, cos, sin, cache, prefill):
         B, T, _ = x.shape
+        if B != 1:
+            raise ValueError("the Qwen runner supports one sequence per cache")
         hd = self.hd
         q, gate = torch.chunk(a.q_proj(x).view(B, T, -1, 2 * hd), 2, dim=-1)
         gate = gate.reshape(B, T, -1)
@@ -155,9 +165,9 @@ class Runner:
             return self.m.lm_head(h).float()
 
     @torch.no_grad()
-    def prefill(self, ids, chunk=512):
+    def prefill(self, ids, chunk=512, *, global_stride=False):
         T = len(ids)
-        rec = {i: _Recorder(self.Hkv, T, self.hd) for i in self.attn_ids}
+        rec = {i: _Recorder(self.Hkv, T, self.hd, global_stride=global_stride) for i in self.attn_ids}
         lin = LinCache(self.lin_ids)
         h = None
         for s in range(0, T, chunk):
