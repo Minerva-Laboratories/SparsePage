@@ -20,6 +20,7 @@ Options (default first; the second group is the older read, OLD_READ):
   seed_policy   "legacy"            | "shared_v1": one subspace start for all pages
   stable_pages  False               | stable score ties, read selected pages in page order
   budget_rule   "legacy"            | "decimal": exact ceil on the decimal keep fraction
+  mode          "compute" (resident KV) | "memory" (retired pages on host, optional shared PageStage)
   query_tile    4                   | 8, number of query heads per CUDA read tile
   coalesced_keys False              | load adjacent key vectors together in each warp
 Passing cov or bound (the older score's ablation switches) without `score` selects the capped score.
@@ -55,7 +56,11 @@ class SparsePageCache:
     def __init__(self, Hkv, Tmax, head_dim=256, rho=KEEP, cov=True, bound=None, sig=None, window=128, device="cuda",
                  use_kernel=None, score=None, heads=None, pages="clustered", exact_read=EXACT_READ, summary_bits=None,
                  cluster_win=CLUSTER_WIN, *, group_size=None, head_map=None, scale=None, seed_policy="legacy",
-                 stable_pages=False, budget_rule="legacy", query_tile=4, coalesced_keys=False):
+                 stable_pages=False, budget_rule="legacy", query_tile=4, coalesced_keys=False,
+                 mode="compute", stage=None):
+        if mode not in ("compute", "memory") or (stage is not None and mode != "memory"):
+            raise ValueError("mode must be compute or memory, a stage applies only to memory mode")
+        self.mode = mode
         if type(query_tile) is not int or query_tile not in (4, 8):
             raise ValueError("query_tile must be 4 or 8")
         if type(coalesced_keys) is not bool:
@@ -114,8 +119,14 @@ class SparsePageCache:
         self.use_kernel = supported if use_kernel is None else use_kernel
         self.cap = -(-Tmax // PAGE) * PAGE
         npg = self.cap // PAGE
-        self.k = torch.zeros(Hkv, self.cap, head_dim, dtype=torch.bfloat16, device=device)
-        self.v = torch.zeros_like(self.k)
+        self._host = None
+        if mode == "compute":
+            self.k = torch.zeros(Hkv, self.cap, head_dim, dtype=torch.bfloat16, device=device)
+            self.v = torch.zeros_like(self.k)
+        else:
+            from .host import HostPages
+            self._host = HostPages(self, device, stage)
+            self.k, self.v = self._host.k, self._host.v
         zeros = lambda dtype, *s: torch.zeros(*s, dtype=dtype, device=device)
         self.mu = self.U = self.sq = self.ss = self.mx = self.mn = None
         if summary_bits == 4:                # mu and U as 4-bit symmetric codes per vector, one fp16 absmax scale each
@@ -133,7 +144,7 @@ class SparsePageCache:
         self.npg = 0            # pages summarized (selectable); the rest [npg * PAGE, n) is the exact window
         self.qm = None          # query metric E[q q^T] per KV head (after_prefill)
         self.cl_end = 0         # end of the last completely clustered window
-        self.dev = self.k.device
+        self.dev = self.lamres.device
         self._order = self._inverse = None
         if order is not None:
             inverse = [0] * len(order)
@@ -159,29 +170,36 @@ class SparsePageCache:
     def _store(self, k, v):
         if k.ndim != 3 or k.shape != v.shape or k.shape[1:] != (self.Hkv, self.D):
             raise ValueError("K and V must both have shape (tokens, Hkv, head_dim)")
-        if k.device != self.k.device or v.device != self.k.device or not k.is_floating_point() or not v.is_floating_point():
+        if k.device != self.dev or v.device != self.dev or not k.is_floating_point() or not v.is_floating_point():
             raise ValueError("K and V must be floating point on the cache device")
         t = k.shape[0]
         if t > self.Tmax - self.n:
             raise ValueError(f"KV capacity exceeded: {self.n} + {t} > {self.Tmax}")
         if not t:
             return
-        self.k[:, self.n:self.n + t] = k.transpose(0, 1).to(torch.bfloat16)
-        self.v[:, self.n:self.n + t] = v.transpose(0, 1).to(torch.bfloat16)
+        target = max(0, (self.n + t - self.window) // PAGE)
+        keys = None
+        if self._host is None:
+            self.k[:, self.n:self.n + t] = k.transpose(0, 1).to(torch.bfloat16)
+            self.v[:, self.n:self.n + t] = v.transpose(0, 1).to(torch.bfloat16)
+        else:
+            keys = self._host.write(self.n, self.npg, target, k, v)
         self.n += t
-        target = max(0, (self.n - self.window) // PAGE)
         if target > self.npg:
-            self._summarize(self.npg, target)
+            self._summarize(self.npg, target, keys)
             self.npg = target
             w = self.cluster_win                        # windows completed while decoding are clustered too
             while self.qm is not None and w and self.cl_end + w <= self.npg * PAGE:
                 self._cluster(max(self.cl_end, PAGE), self.cl_end + w)
                 self.cl_end += w
 
-    def _summarize(self, a, b):
+    def _summarize(self, a, b, keys=None):
         """(re)compute the summaries of pages [a, b) from the stored keys"""
         final = self.score_kind == "final"
-        s = summarize(self.k[:, a * PAGE:b * PAGE].transpose(0, 1), rk=self.rk,
+        if keys is None:
+            keys = (self.k[:, a * PAGE:b * PAGE] if self._host is None
+                    else self._host.device_keys(a * PAGE, b * PAGE))
+        s = summarize(keys.transpose(0, 1), rk=self.rk,
                       bounds=not final, gs=final, seed_policy=self.seed_policy)
         self.lamres[:, a:b] = s["lamres"]
         if self.summary_bits == 4:
@@ -210,11 +228,19 @@ class SparsePageCache:
             return
         for h in range(self.Hkv):
             ev, EV = torch.linalg.eigh(self.qm[h].double().cpu())
-            QM = (EV @ torch.diag(ev.clamp_min(0).sqrt()) @ EV.T).float().to(self.k.device)
-            lab = balanced_kmeans_lean(self.k[h, a:b].float() @ QM, P, PAGE)
-            perm = torch.argsort(lab, stable=True) + a
-            self.k[h, a:b] = self.k[h, perm]
-            self.v[h, a:b] = self.v[h, perm]
+            QM = (EV @ torch.diag(ev.clamp_min(0).sqrt()) @ EV.T).float().to(self.dev)
+            host = self._host is not None
+            keys = self.k[h, a:b].to(self.dev, non_blocking=host)
+            vals = self.v[h, a:b].to(self.dev, non_blocking=host)
+            lab = balanced_kmeans_lean(keys.float() @ QM, P, PAGE)
+            perm = torch.argsort(lab, stable=True)
+            kp, vp = keys[perm], vals[perm]
+            self.k[h, a:b].copy_(kp, non_blocking=host)
+            self.v[h, a:b].copy_(vp, non_blocking=host)
+            if host and self._host.start < b:
+                # An unusually long exact prefix may still include retired pages.
+                self._host.tail_k[h, a:b].copy_(kp)
+                self._host.tail_v[h, a:b].copy_(vp)
         self._summarize(a // PAGE, b // PAGE)
 
     def after_prefill(self, qm):
@@ -223,7 +249,7 @@ class SparsePageCache:
         clustered again, whole, once complete). Without this call the pages stay contiguous."""
         if self.pages != "clustered":
             return
-        if qm.shape != (self.Hkv, self.D, self.D) or qm.device != self.k.device or not qm.is_floating_point():
+        if qm.shape != (self.Hkv, self.D, self.D) or qm.device != self.dev or not qm.is_floating_point():
             raise ValueError("expected query metric (Hkv, D, D) on the cache device")
         self.qm = qm.float()
         end, w = self.npg * PAGE, self.cluster_win or self.npg * PAGE
@@ -253,7 +279,7 @@ class SparsePageCache:
         group = q.size(0) // self.Hkv
         if self.group_size is not None and self.group_size != group:
             raise ValueError("query has the wrong number of heads")
-        if q.device != self.k.device or not q.is_floating_point():
+        if q.device != self.dev or not q.is_floating_point():
             raise ValueError("query must be floating point on the cache device")
         if self._order is not None:
             q = q.index_select(0, self._order)
@@ -265,9 +291,14 @@ class SparsePageCache:
     def _reads_all(self):
         return bool(self.exact_read) and self.n <= self.exact_read
 
+    def _base_keys(self):
+        if self._host is not None:
+            return self._host.exact_keys(self.n, self.npg)
+        return torch.cat([self.k[:, :PAGE], self.k[:, self.npg * PAGE:self.n]], 1)
+
     def _base(self, qs):
         """(Hkv, G): lse of the exact logits over page 0 and the recent window (the 'sum' rule's normaliser)"""
-        k = torch.cat([self.k[:, :PAGE], self.k[:, self.npg * PAGE:self.n]], 1).float()
+        k = self._base_keys().float()
         return torch.logsumexp(torch.einsum("hgd,htd->hgt", qs, k), -1)
 
     def page_scores(self, q):
@@ -304,8 +335,11 @@ class SparsePageCache:
         win = torch.arange(w0, self.n, device=q.device)
         out = []
         for h in range(self.Hkv):
-            tok = torch.cat([(sel[h][:, None] * PAGE + torch.arange(PAGE, device=q.device)[None]).reshape(-1), win])
-            Kh, Vh = self.k[h, tok].float(), self.v[h, tok].float()
+            if self._host is None:
+                tok = torch.cat([(sel[h][:, None] * PAGE + torch.arange(PAGE, device=q.device)[None]).reshape(-1), win])
+                Kh, Vh = self.k[h, tok].float(), self.v[h, tok].float()
+            else:
+                Kh, Vh = self._host.reference_rows(h, sel[h], w0, self.n)
             out.append(torch.softmax(qs[h] @ Kh.T, -1) @ Vh)
         return self._restore_heads(torch.cat(out))
 
@@ -317,11 +351,12 @@ class SparsePageCache:
         return (group == G and self.heads == "max" and self.summary_bits == 16 and
                 self.rk == (8 if self.score_kind == "final" else 2) and not self.stable_pages)
 
-    def _read_pass(self, ext, qs, start, n, pages, block, partials):
+    def _read_pass(self, ext, qs, start, n, pages, block, partials, payload=None):
+        k, v = (self.k, self.v) if payload is None else payload
         if self.query_tile == 4 and not self.coalesced_keys:
-            ext.pass_(qs, self.k, self.v, start, n, pages, block, *partials)
+            ext.pass_(qs, k, v, start, n, pages, block, *partials)
         else:
-            ext.pass_tiled(qs, self.k, self.v, start, n, pages, block, *partials, self.query_tile, self.coalesced_keys)
+            ext.pass_tiled(qs, k, v, start, n, pages, block, *partials, self.query_tile, self.coalesced_keys)
 
     def attend_kernel(self, q):
         from .ext import ext
@@ -351,13 +386,20 @@ class SparsePageCache:
         nb1 = -(-n1 // tpb1)
         p1 = self._partials(max(nb1, 1), group)
         if nb1:
-            self._read_pass(e, qs, 0, n1, self.sel, tpb1, p1)
+            if self._host is None:
+                self._read_pass(e, qs, 0, n1, self.sel, tpb1, p1)
+            else:
+                self._host.attention(self, e, qs, m, tpb1, p1)
         w0 = 0 if everything else self.npg * PAGE
         nw = self.n - w0
         nb2 = -(-nw // 64)
         p2 = self._partials(max(nb2, 1), group)
         if nb2:
-            self._read_pass(e, qs, w0, nw, None, 64, p2)
+            if self._host is None:
+                self._read_pass(e, qs, w0, nw, None, 64, p2)
+            else:
+                self._read_pass(e, qs, w0 - self._host.start, nw, None, 64, p2,
+                                (self._host.tail_k, self._host.tail_v))
         out = torch.empty(self.Hkv * group, self.D, device=self.dev, dtype=torch.float32)
         e.combine(*p1, nb1, *p2, nb2, None, out)
         return self._restore_heads(out)

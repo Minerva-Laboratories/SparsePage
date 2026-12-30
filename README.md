@@ -268,6 +268,7 @@ SparsePageCache(Hkv, Tmax, head_dim=256, rho=0.2, cov=True, bound=None, sig=None
 | `window` | minimum exact recent window in tokens (a multiple of 128) |
 | `device`, `use_kernel` | `None` selects CUDA for widths 64, 96, 128, 192 and 256 on CUDA devices. Other shapes use PyTorch. `True` requires a supported CUDA configuration |
 | `group_size`, `head_map` | Infer the number of queries per KV head or require a specific count. Pass a list of KV indices in model query order for interleaved groups |
+| `mode`, `stage` | `"compute"` keeps all bf16 pages on device. `"memory"` archives retired pages on the host. Pass a `PageStage` to reuse bounded GPU scratch across layers |
 | `query_tile`, `coalesced_keys` | CUDA reads four query heads per tile by default. Set `query_tile=8` to use eight. Set `coalesced_keys=True` for contiguous key loads through shared memory. These options leave the model's query grouping and page budget unchanged |
 | `scale` | Query multiplier, normally `head_dim ** -0.5`. Pass 1 for queries that already include the model scale |
 | `seed_policy` | `legacy` assigns subspace starts by batch slot. `shared_v1` uses a common starting basis for every page |
@@ -315,6 +316,34 @@ selector remains responsible for excluding pages that have capacity but contain 
 | `select` | Hkv blocks of 1024 threads | top-m per KV head by radix select: scores mapped to order-preserving 32-bit keys in shared memory, four rounds of 8-bit histograms find the m-th key, then a compaction writes exactly m page indices (ties included up to m). No sort, no host sync. |
 | `pass_`, `pass_tiled` | (blocks, Hkv, ceil(G / query_tile)) of 4 warps | A split-K read processes a token range or a page list. Each block computes up to four or eight queries, keeps the reference accumulation order and writes one partial maximum, denominator and value vector per query. |
 | `combine` | Hkv·G blocks of D threads | merges the two partial sets (opened pages, window) into the output; the first set may be in a transformed domain and is rotated back by an optional `R` (`acc @ R`). |
+
+**Storage modes.** Both modes compute the same summaries and select a single ordered list per KV head.
+In compute mode, the CUDA reader addresses that list directly in device memory. Memory mode stores retired
+bf16 KV pages in pinned host RAM. The first page and the recent tokens stay on the device, alongside the
+summaries and a reusable staging buffer. The exact prefix can grow to `exact_read` tokens before sparse
+decode starts. When the prefix grows past this point, the buffer for the exact region is reused for the
+recent window. A retirement copies each closed page once, while clustering can reload and reorder a segment.
+
+```python
+from sparsepage import PageStage, SparsePageCache
+
+stage = PageStage(Hkv=2, head_dim=256, pages=32, device="cuda")
+cache = SparsePageCache(2, 131072, 256, mode="memory", stage=stage, device="cuda")
+```
+
+Use a shared stage only for sequential attention calls on the same CUDA stream. Its capacity is per KV
+head. Each transfer covers one or more complete split-K blocks so the partial sums and their combination
+keep the resident order. A stage smaller than a single required block raises an error. The default stage
+fits a full block even at a keep fraction of one. The host reader loads each selected page from host RAM
+once per step, except for page zero, which comes from the local copy. Head grouping changes the work on
+the GPU without multiplying these transfers. A stage of S pages per head uses `4 * Hkv * S * 128 * head_dim`
+bytes. Allocate pinned memory only when the archive fits in host RAM.
+
+In memory mode `cache.k` and `cache.v` contain only the retired prefix through `cache.npg * 128` on the
+host. Wait for device work to complete before inspecting these tensors on the CPU. Use the cache methods
+for writes and reads. The reference path for unsupported widths gathers the selection on the host and
+synchronizes. Only the CUDA path supports asynchronous capture. Build the optional `host_ext()` from
+`sparsepage.ext` in addition to the width-specific reader before capturing a memory-mode decode.
 
 **Graph capture.** No kernel reads a value back to the host. `SparsePageCache.attend_kernel` passes the page count and
 `m` from the host, so a graph captured from it is valid for the cache length at capture time (this is what
