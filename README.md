@@ -23,8 +23,7 @@ reads the top 20% of pages exactly and drops the rest. Nothing is trained. No ho
 [**Kernels**](#how-the-kernels-work) ·
 [**Raw results**](https://github.com/Minerva-Laboratories/SparsePage/blob/main/results/README.md) ·
 [**HgRT**](https://github.com/Minerva-Laboratories/HgRT) ·
-[**FoveaKV**](https://github.com/Minerva-Laboratories/FoveaKV) ·
-[**DepthSkip**](https://github.com/Minerva-Laboratories/DepthSkip)
+[**FoveaKV**](https://github.com/Minerva-Laboratories/FoveaKV)
 
 </div>
 
@@ -427,9 +426,8 @@ What SparsePage adds:
 
 | repository | role |
 |---|---|
-| [HgRT](https://github.com/Minerva-Laboratories/HgRT) | the long-context stack: DepthSkip prefill, then FoveaKV pages + page selection in one CUDA-graph decode step; includes this repository as `third_party/sparsepage`. Its `stack<keep%>` cache runs the older read |
+| [HgRT](https://github.com/Minerva-Laboratories/HgRT) | CUDA inference with SparsePage page selection and optional progressive FoveaKV refinement |
 | [FoveaKV](https://github.com/Minerva-Laboratories/FoveaKV) | 2-bit KV cache with 2-bit residuals for the attended tokens; the SparsePage kernels are adapted from its decode kernels, and the tree study ran in its harness |
-| [DepthSkip](https://github.com/Minerva-Laboratories/DepthSkip) | training-free layer skipping for the prompt pass |
 
 ## Limitations
 
