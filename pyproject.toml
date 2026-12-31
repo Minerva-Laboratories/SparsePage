@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sparsepage"
-version = "0.2.0"
+version = "0.3.0rc1"
 description = "Summary-scored page selection for long-context decode attention: score every 128-token page on the GPU, read the top 20% exactly, drop the rest (CUDA, graph-capturable)."
 readme = "README.md"
 requires-python = ">=3.10"

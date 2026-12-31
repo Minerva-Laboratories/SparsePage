@@ -9,4 +9,4 @@ from .summaries import (PAGE, RK, RK_FINAL, RK_OLD, SIG, SIG_FINAL, SIG_OLD, fin
 __all__ = ["SparsePageCache", "PageStage", "ClusteredPageCache", "OLD_READ", "SHARED_V1", "query_metric", "page_scores", "group_scores",
            "final_scores", "summarize", "top_dirs", "tokens_per_block", "PAGE", "RK", "SIG", "RK_FINAL", "SIG_FINAL",
            "RK_OLD", "SIG_OLD", "KEEP", "EXACT_READ", "CLUSTER_WIN", "G"]
-__version__ = "0.2.0"
+__version__ = "0.3.0rc1"
