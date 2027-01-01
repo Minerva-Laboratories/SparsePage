@@ -167,7 +167,7 @@ class SparsePageCache:
         self._rho, self._ratio = value, ratio
 
     # ---------------------------------------------------------------------------------------------- writes
-    def _store(self, k, v):
+    def _store(self, k, v, *, defer_clusters=False):
         if k.ndim != 3 or k.shape != v.shape or k.shape[1:] != (self.Hkv, self.D):
             raise ValueError("K and V must both have shape (tokens, Hkv, head_dim)")
         if k.device != self.dev or v.device != self.dev or not k.is_floating_point() or not v.is_floating_point():
@@ -183,7 +183,7 @@ class SparsePageCache:
             self.k[:, self.n:self.n + t] = k.transpose(0, 1).to(torch.bfloat16)
             self.v[:, self.n:self.n + t] = v.transpose(0, 1).to(torch.bfloat16)
         else:
-            keys = self._host.write(self.n, self.npg, target, k, v)
+            keys = self._host.write(self.n, self.npg, target, k, v, defer_clusters=defer_clusters)
         self.n += t
         if target > self.npg:
             self._summarize(self.npg, target, keys)
@@ -221,27 +221,36 @@ class SparsePageCache:
         vec = c * self.ss[:, :p].float()[..., None]
         return vec[:, :, 0], vec[:, :, 1:]
 
-    def _cluster(self, a, b):
+    def _cluster(self, a, b, source=None):
         """tokens [a, b) (whole pages) -> balanced clusters of PAGE tokens in the query metric, K / V stored permuted"""
         P = (b - a) // PAGE
         if P < 3:
+            if source is not None and b > a:
+                for dst, src in zip((self.k, self.v), source):
+                    for h in range(self.Hkv):
+                        dst[h, a:b].copy_(src[h, a:b].contiguous(), non_blocking=self._host.pin)
             return
+        reordered = (torch.empty((self.Hkv, b - a, self.D), device=self.dev, dtype=torch.bfloat16)
+                     if source is not None else None)
+        src_k, src_v = (self.k, self.v) if source is None else source
         for h in range(self.Hkv):
             ev, EV = torch.linalg.eigh(self.qm[h].double().cpu())
             QM = (EV @ torch.diag(ev.clamp_min(0).sqrt()) @ EV.T).float().to(self.dev)
             host = self._host is not None
-            keys = self.k[h, a:b].to(self.dev, non_blocking=host)
-            vals = self.v[h, a:b].to(self.dev, non_blocking=host)
+            keys = src_k[h, a:b].to(self.dev, non_blocking=host)
+            vals = src_v[h, a:b].to(self.dev, non_blocking=host)
             lab = balanced_kmeans_lean(keys.float() @ QM, P, PAGE)
             perm = torch.argsort(lab, stable=True)
             kp, vp = keys[perm], vals[perm]
             self.k[h, a:b].copy_(kp, non_blocking=host)
             self.v[h, a:b].copy_(vp, non_blocking=host)
+            if reordered is not None:
+                reordered[h].copy_(kp)
             if host and self._host.start < b:
                 # An unusually long exact prefix may still include retired pages.
                 self._host.tail_k[h, a:b].copy_(kp)
                 self._host.tail_v[h, a:b].copy_(vp)
-        self._summarize(a // PAGE, b // PAGE)
+        self._summarize(a // PAGE, b // PAGE, reordered)
 
     def after_prefill(self, qm):
         """qm (Hkv, D, D): E[q q^T] of the prefill's queries per KV head (clustered.query_metric). With
@@ -249,13 +258,30 @@ class SparsePageCache:
         clustered again, whole, once complete). Without this call the pages stay contiguous."""
         if self.pages != "clustered":
             return
+        self._check_metric(qm)
+        self._finish_clusters(qm)
+
+    def _check_metric(self, qm):
         if qm.shape != (self.Hkv, self.D, self.D) or qm.device != self.dev or not qm.is_floating_point():
             raise ValueError("expected query metric (Hkv, D, D) on the cache device")
+
+    def _finish_clusters(self, qm, source=None):
         self.qm = qm.float()
         end, w = self.npg * PAGE, self.cluster_win or self.npg * PAGE
         for s in range(0, end, w or 1):
-            self._cluster(max(s, PAGE), min(s + w, end))
+            self._cluster(max(s, PAGE), min(s + w, end), source)
         self.cl_end = end // self.cluster_win * self.cluster_win if self.cluster_win else 0
+
+    def prefill_clustered(self, k, v, qm):
+        """Build a fresh clustered archive directly from a read-only device snapshot."""
+        if self.n or self.qm is not None or self.pages != "clustered" or self._host is None:
+            raise ValueError("expected an empty clustered memory cache")
+        self._check_metric(qm)
+        if k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
+            raise ValueError("direct archive requires bf16 keys and values")
+        # Preserve the initial summary batch shape for legacy page-dependent seeds.
+        self._store(k, v, defer_clusters=True)
+        self._finish_clusters(qm, (k.transpose(0, 1), v.transpose(0, 1)))
 
     def prefill(self, k, v):
         self._store(k, v)

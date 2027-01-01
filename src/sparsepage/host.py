@@ -62,7 +62,7 @@ class HostPages:
         self.sink_v = torch.empty_like(self.sink_k)
         self.start = 0
 
-    def write(self, n, npg, target, k, v):
+    def write(self, n, npg, target, k, v, *, defer_clusters=False):
         """Append an input chunk. Copy each retired row to the host only once, never the whole history.
 
         Return the exact key batch for summarization so the host-backed path uses the same starts,
@@ -83,9 +83,11 @@ class HostPages:
                 else:
                     closed = prev.clone() if prev.shape[1] else added
                 # Per-head contiguous transfers avoid temporary host views with different strides.
+                # Initial clustered prefill writes the other pages in final order.
                 closed = closed.contiguous()
+                end = PAGE if defer_clusters else right - left
                 for h in range(closed.size(0)):
-                    archive[h, left:right].copy_(closed[h], non_blocking=self.pin)
+                    archive[h, left:left + end].copy_(closed[h, :end], non_blocking=self.pin)
                 if not left:
                     first.copy_(closed[:, :PAGE])
                 if tail is self.tail_k:

@@ -170,3 +170,35 @@ def test_stage_too_small_for_one_split():
     c.prefill(k, v)
     with pytest.raises(ValueError, match="stage too small"):
         c.attend(torch.randn(8, 64, device="cuda"))
+
+
+@pytest.mark.parametrize("n", [64, 256, 512, 641, 1000, 1415, 2304])
+@pytest.mark.parametrize("policy", ["legacy", "shared_v1"])
+def test_direct_archive(n, policy, monkeypatch):
+    torch.manual_seed(147)
+    def cache():
+        return SparsePageCache(2, 2560, 64, mode="memory", device="cpu", cluster_win=1024,
+                               exact_read=1024, seed_policy=policy, summary_bits=4, score="final")
+    a, b = cache(), cache()
+    k, v = (torch.randn(2, 2560, 64).bfloat16().transpose(0, 1) for _ in range(2))
+    original = k.clone(), v.clone()
+    qm = torch.eye(64).expand(2, -1, -1)
+    a.prefill(k[:n], v[:n])
+    a.after_prefill(qm)
+    with monkeypatch.context() as patch:
+        patch.setattr(b._host, "device_keys", lambda *args: pytest.fail("archive readback"))
+        b.prefill_clustered(k[:n], v[:n], qm)
+    for stop in (n, n + 129):
+        if stop > n:
+            for c in (a, b):
+                c.append(k[n:stop], v[n:stop])
+        assert (a.n, a.npg, a.cl_end) == (b.n, b.npg, b.cl_end)
+        for name in ("k", "v"):
+            same_bits(getattr(a, name)[:, :a.npg * PAGE], getattr(b, name)[:, :b.npg * PAGE])
+            tail = "tail_" + name
+            t = stop - a._host.start
+            same_bits(getattr(a._host, tail)[:, :t], getattr(b._host, tail)[:, :t])
+        for name in ("sq", "ss", "lamres"):
+            same_bits(getattr(a, name), getattr(b, name))
+    same_bits(k, original[0])
+    same_bits(v, original[1])
